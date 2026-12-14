@@ -16,6 +16,7 @@ import {
   hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
+  type AcpAuthMethodId,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -485,6 +486,9 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly defaultCodeModeEnabled: boolean
+  private readonly defaultAuthMethod?: AcpAuthMethodId
+  private readonly defaultAgyBin?: string
+  private readonly defaultAgyHome?: string
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -497,12 +501,45 @@ export class SessionBridgeManager {
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
       readonly defaultCodeModeEnabled?: boolean
+      readonly defaultAuthMethod?: AcpAuthMethodId
+      readonly defaultAgyBin?: string
+      readonly defaultAgyHome?: string
     },
   ) {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
-    this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
-    this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
+    const rawOptAuth = typeof ctx.options?.authMethod === "string" ? ctx.options.authMethod.trim() : undefined
+    this.defaultAuthMethod =
+      options?.defaultAuthMethod ??
+      (rawOptAuth === "oauth-personal" ||
+      rawOptAuth === "oauth-business" ||
+      rawOptAuth === "gemini-api-key" ||
+      rawOptAuth === "agent-platform"
+        ? rawOptAuth
+        : undefined)
+    const rawOptBin = typeof ctx.options?.agyBin === "string" ? ctx.options.agyBin.trim() : undefined
+    this.defaultAgyBin = options?.defaultAgyBin ?? (rawOptBin || undefined)
+    const rawOptHome = typeof ctx.options?.agyHome === "string" ? ctx.options.agyHome.trim() : undefined
+    this.defaultAgyHome =
+      options?.defaultAgyHome ??
+      (process.env.ANTIGRAVITY_ACP_HOME?.trim() || rawOptHome || undefined)
+    this.discoverModelsFn =
+      options?.discoverModels ??
+      ((cwd) =>
+        discoverAcpModels(cwd, {
+          binaryPath: this.defaultAgyBin,
+          authMethod: this.defaultAuthMethod,
+          homeDir: this.defaultAgyHome,
+        }))
+    this.createProcFn =
+      options?.createProc ??
+      ((opts) =>
+        new AcpProcess({
+          ...opts,
+          binaryPath: opts.binaryPath ?? this.defaultAgyBin,
+          authMethod: opts.authMethod ?? this.defaultAuthMethod,
+          homeDir: opts.homeDir ?? this.defaultAgyHome,
+        }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.defaultCodeModeEnabled = options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options)
     if (sharedCatalog && sharedCatalog.length > 0) {

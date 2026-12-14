@@ -394,6 +394,8 @@ export function resolveAcpModelTarget(
 export interface AcpProcessOptions {
   readonly cwd: string
   readonly binaryPath?: string
+  readonly authMethod?: AcpAuthMethodId
+  readonly homeDir?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -436,10 +438,19 @@ const KNOWN_AUTH_METHODS: readonly string[] = [
  * Explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins; otherwise `GEMINI_API_KEY`
  * selects `gemini-api-key`; otherwise thin consumer default `oauth-personal`.
  */
-export function resolveAcpAuthMethod(env: NodeJS.ProcessEnv = process.env): AcpAuthMethodId {
+export function resolveAcpAuthMethod(
+  env: NodeJS.ProcessEnv = process.env,
+  optionOverride?: unknown,
+): AcpAuthMethodId {
   const override = env.ANTIGRAVITY_ACP_AUTH_METHOD?.trim()
   if (override && (KNOWN_AUTH_METHODS as readonly string[]).includes(override)) {
     return override as AcpAuthMethodId
+  }
+  if (typeof optionOverride === "string") {
+    const opt = optionOverride.trim()
+    if ((KNOWN_AUTH_METHODS as readonly string[]).includes(opt)) {
+      return opt as AcpAuthMethodId
+    }
   }
   if (env.GEMINI_API_KEY?.trim()) return "gemini-api-key"
   return "oauth-personal"
@@ -468,9 +479,23 @@ const OAUTH_COLLIDING_ENV_KEYS = [
 export function buildAgySpawnEnv(
   source: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  optionOverride?: unknown,
+  homeDirOverride?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source }
-  const method = resolveAcpAuthMethod(source)
+  const trimmedHome = homeDirOverride?.trim()
+  if (trimmedHome) {
+    env.HOME = trimmedHome
+    // Keep agy's own XDG/config paths aligned with the host user's HOME when
+    // OpenCode itself runs under an isolated private HOME (for example Exac city).
+    if (source.HOME && source.HOME !== trimmedHome) {
+      env.XDG_CONFIG_HOME = path.join(trimmedHome, ".config")
+      env.XDG_DATA_HOME = path.join(trimmedHome, ".local", "share")
+      env.XDG_STATE_HOME = path.join(trimmedHome, ".local", "state")
+      env.XDG_CACHE_HOME = path.join(trimmedHome, ".cache")
+    }
+  }
+  const method = resolveAcpAuthMethod(source, optionOverride)
   if (method === "oauth-personal" || method === "oauth-business") {
     if (platform === "win32") {
       const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k) => k.toLowerCase()))
@@ -502,7 +527,7 @@ export function buildAgySpawnOptions(
   return {
     cwd: options.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: buildAgySpawnEnv(),
+    env: buildAgySpawnEnv(process.env, platform, options.authMethod, options.homeDir),
     detached: platform !== "win32",
     windowsHide: true,
   }
@@ -932,11 +957,11 @@ export class AcpProcess {
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */
   async authenticate(params?: AcpAuthenticateParams): Promise<any | undefined> {
-    const rawMethod = params?.methodId
+    const rawMethod = params?.methodId ?? this.options.authMethod
     const methodId =
       rawMethod && (KNOWN_AUTH_METHODS as readonly string[]).includes(rawMethod)
         ? rawMethod
-        : resolveAcpAuthMethod()
+        : resolveAcpAuthMethod(process.env, this.options.authMethod)
     if (
       methodId === "gemini-api-key" &&
       !process.env.GEMINI_API_KEY?.trim() &&
@@ -1038,11 +1063,22 @@ export class AcpProcess {
 
 export async function discoverAcpModels(
   cwd: string,
-  options?: { readonly binaryPath?: string },
+  options?: { readonly binaryPath?: string; readonly authMethod?: AcpAuthMethodId; readonly homeDir?: string },
 ): Promise<readonly AcpDiscoveredModel[]> {
-  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath })
+  const proc = new AcpProcess({
+    cwd,
+    binaryPath: options?.binaryPath,
+    authMethod: options?.authMethod,
+    homeDir: options?.homeDir,
+  })
   try {
     await proc.initialize()
+    try {
+      await proc.authenticate()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+    }
     const sess = await proc.newSession({ cwd, mcpServers: [] })
     // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
     const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
