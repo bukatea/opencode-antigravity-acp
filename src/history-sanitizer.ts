@@ -11,6 +11,13 @@ export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
+/**
+ * Narrower pattern for `agent_message_chunk` prose: only matches agy's own
+ * retry-banner lines (e.g. `⚠ API error (attempt 1): ...`), never ordinary
+ * assistant prose or code quoting error constants like status codes.
+ */
+export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\s*)?API error \(attempt \d+\):/i
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",
@@ -782,7 +789,7 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
       .join("\n")
     return (
       assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
+      STREAMED_API_ERROR_PATTERN.test(assistantText)
     )
   }
 

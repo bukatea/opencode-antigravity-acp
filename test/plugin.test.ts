@@ -3687,3 +3687,370 @@ describe("Default tool bridge (Code Mode vs Pure ACP)", () => {
     await bridge.disposeAll()
   })
 })
+
+describe("Prose quota false-positive guard, mid-turn steering, and /btw isolation", () => {
+  test("assistant prose quoting quota/permission constants does not abort or trip cooldown", async () => {
+    let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
+    const makeFakeProc = (opts: any) => {
+      capturedOnUpdate = opts.onUpdate
+      const state = { disposed: false, closed: false, cancels: 0 }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-prose-1" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          state.cancels++
+        },
+        cancel: async () => {},
+        prompt: async (sid: string) => {
+          capturedOnUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "L2324 catches `RESOURCE_EXHAUSTED` / `PERMISSION_DENIED` / `(code 429)` / `(code 403)` / Individual quota reached in docs.",
+            },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+        _state: state,
+      } as any
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "explain quota errors" }] }],
+      headers: { "x-opencode-session-id": "ses-prose-1", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+    expect(text).toContain("RESOURCE_EXHAUSTED")
+    expect(text).toContain("PERMISSION_DENIED")
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-prose-1").cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+  })
+
+  test("genuine agy retry banner in agent_message_chunk still trips cooldown cleanly", async () => {
+    let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
+    const makeFakeProc = (opts: any) => {
+      capturedOnUpdate = opts.onUpdate
+      const state = { disposed: false, closed: false, cancels: 0 }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-banner-1" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          state.cancels++
+        },
+        cancel: async () => {},
+        prompt: async (sid: string) => {
+          capturedOnUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached",
+            },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+      } as any
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": "ses-banner-1", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("quota_cooldown")
+    expect(bridge.getState("ses-banner-1").cooldownUntil).toBeGreaterThan(Date.now())
+    await bridge.disposeAll()
+  })
+
+  test("mid-turn steer yields immediately while streaming and reuses the same live ACP session", async () => {
+    let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
+    let resolvePrompt1: ((res: any) => void) | undefined
+    const prompts: any[] = []
+    let cancels = 0
+    const makeFakeProc = (opts: any) => {
+      capturedOnUpdate = opts.onUpdate
+      const state = { disposed: false, closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-steer-1" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          cancels++
+          resolvePrompt1?.({ stopReason: "cancelled" })
+        },
+        cancel: async () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          prompts.push(blocks)
+          if (prompts.length === 1) {
+            capturedOnUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Working on original task..." },
+            })
+            return await new Promise((resolve) => {
+              resolvePrompt1 = resolve
+            })
+          }
+          capturedOnUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Got your steer!" },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+      } as any
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    // Simulate origin prompt hook before turn 1
+    bridge.recordPromptHook("ses-steer-1", "msg-origin", "steer")
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "start long task" }] }],
+      headers: { "x-opencode-session-id": "ses-steer-1", "x-opencode-request-kind": "primary" },
+    } as any)
+
+    // Async delivery of origin prompt event must NOT self-cancel the turn.
+    bridge.requestSteer("ses-steer-1", "msg-origin")
+    expect(cancels).toBe(0)
+
+    // A queued message must NOT steer the turn.
+    bridge.recordPromptHook("ses-steer-1", "msg-queued", "queue")
+    expect(cancels).toBe(0)
+
+    // A genuine mid-turn steer yields immediately while streaming.
+    bridge.recordPromptHook("ses-steer-1", "msg-steer-2", "steer")
+    const parts1 = await readAllParts(res1.stream)
+    expect(cancels).toBe(1)
+    expect(parts1.some((p) => p.type === "error")).toBe(false)
+    expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+
+    // Follow-up steer turn reuses the same live ACP session.
+    const res2 = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "start long task" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Working on original task...", providerOptions: { "antigravity-acp": { acp: true } } }],
+        },
+        { role: "user", content: [{ type: "text", text: "actually stop and do X" }] },
+      ],
+      headers: { "x-opencode-session-id": "ses-steer-1", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts2 = await readAllParts(res2.stream)
+    const text2 = parts2.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+    expect(text2).toBe("Got your steer!")
+    expect(prompts.length).toBe(2)
+    expect(prompts[1]).toEqual([{ type: "text", text: "actually stop and do X" }])
+    await bridge.disposeAll()
+  })
+
+  test("mid-turn steer waits for an in-flight native tool to finish then yields at tool boundary", async () => {
+    let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
+    let resolvePrompt: ((res: any) => void) | undefined
+    let cancels = 0
+    const makeFakeProc = (opts: any) => {
+      capturedOnUpdate = opts.onUpdate
+      const state = { disposed: false, closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-steer-tool" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          cancels++
+          resolvePrompt?.({ stopReason: "cancelled" })
+        },
+        cancel: async () => {},
+        prompt: async (sid: string) => {
+          capturedOnUpdate?.(sid, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-1",
+            name: "read_file",
+            rawInput: { Path: "/tmp/a.txt" },
+          })
+          return await new Promise((resolve) => {
+            resolvePrompt = resolve
+          })
+        },
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+      } as any
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "inspect repo" }] }],
+      headers: { "x-opencode-session-id": "ses-steer-tool", "x-opencode-request-kind": "primary" },
+    } as any)
+
+    // Tool is currently running: steer must wait instead of killing it mid-flight.
+    await waitFor(() => (bridge as any).getOrCreateSession("ses-steer-tool").activeTurn?.activeNativeTools.size === 1)
+    bridge.recordPromptHook("ses-steer-tool", "msg-steer-tool", "steer")
+    expect(cancels).toBe(0)
+
+    // Tool finishes -> bridge emits tool-result and immediately yields at the tool boundary.
+    capturedOnUpdate?.("acp-steer-tool", {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-1",
+      status: "completed",
+      rawOutput: "file contents",
+    })
+    const parts = await readAllParts(res.stream)
+    expect(cancels).toBe(1)
+    expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "tc-1")).toBe(true)
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+    await bridge.disposeAll()
+  })
+
+  test("/btw (x-opencode-request-kind: generate) runs in an isolated process without interrupting primary turn", async () => {
+    const procs: any[] = []
+    let resolvePrimary: ((res: any) => void) | undefined
+    const makeFakeProc = (opts: any) => {
+      const idx = procs.length
+      const state = { disposed: false, closed: false, cancels: 0 }
+      const proc: any = {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `acp-iso-${idx}` }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          state.cancels++
+        },
+        cancel: async () => {
+          state.cancels++
+        },
+        prompt: async (sid: string) => {
+          if (idx === 0) {
+            opts.onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "primary-still-running" },
+            })
+            return await new Promise((resolve) => {
+              resolvePrimary = resolve
+            })
+          }
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "btw-quick-answer" },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+        _state: state,
+      }
+      procs.push(proc)
+      return proc
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+
+    // Start primary turn on ses-shared.
+    const primaryRes = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "long main task" }] }],
+      headers: { "x-opencode-session-id": "ses-shared", "x-opencode-request-kind": "primary" },
+    } as any)
+    await waitFor(() => procs.length === 1)
+
+    // Fire /btw (generate) with the SAME session ID while primary is still running!
+    const btwRes = await lm.doStream({
+      prompt: [
+        { role: "system", content: "Answer briefly without tools." },
+        { role: "user", content: [{ type: "text", text: "quick side question" }] },
+      ],
+      headers: { "x-opencode-session-id": "ses-shared", "x-opencode-request-kind": "generate" },
+    } as any)
+    const btwParts = await readAllParts(btwRes.stream)
+    const btwText = btwParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+    expect(btwText).toBe("btw-quick-answer")
+    expect(procs.length).toBe(2)
+    expect(procs[0]._state.cancels).toBe(0)
+    expect(procs[1]._state.disposed).toBe(true)
+
+    // Primary turn finishes cleanly untouched!
+    resolvePrimary?.({ stopReason: "end_turn" })
+    const primaryParts = await readAllParts(primaryRes.stream)
+    expect(primaryParts.some((p) => p.type === "error")).toBe(false)
+    const primaryText = primaryParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+    expect(primaryText).toBe("primary-still-running")
+    await bridge.disposeAll()
+  })
+})

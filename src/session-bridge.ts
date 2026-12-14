@@ -30,6 +30,7 @@ import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
@@ -145,6 +146,14 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
+  originPromptId?: string
+  /** Set when a mid-turn steer inbox item arrived while native tools were running. */
+  steerPending?: boolean
+  /** Set once this turn yielded cleanly so OpenCode can promote the pending steer. */
+  steered?: boolean
+  /** Inbox IDs that requested a steer for this turn (cleared on cancel/deliver). */
+  readonly steerInboxIds?: Set<string>
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -190,6 +199,10 @@ interface BridgeSession {
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   lastContextUsed?: number
+  /** Latest prompt messageID observed synchronously via session.hook("prompt"). */
+  lastPromptHookId?: string
+  /** Bounded set of recently settled/cancelled inbox IDs so async events can't re-trigger steer. */
+  deliveredInboxIds?: Set<string>
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -489,6 +502,8 @@ export class SessionBridgeManager {
   private readonly defaultAuthMethod?: AcpAuthMethodId
   private readonly defaultAgyBin?: string
   private readonly defaultAgyHome?: string
+  /** Bounded map of latest prompt messageID per session (captured before first ACP turn too). */
+  private lastPromptHookBySession = new Map<string, string>()
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -1187,6 +1202,127 @@ export class SessionBridgeManager {
     }
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
+  }
+
+  private rememberSettledInbox(s: BridgeSession, inboxID: string): void {
+    const set = (s.deliveredInboxIds ??= new Set())
+    set.add(inboxID)
+    if (set.size > 64) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+  }
+
+  /**
+   * Called synchronously from `session.hook("prompt")`.
+   * If a turn is already active and `delivery === "steer"`, this is guaranteed to
+   * be a new mid-turn steer message rather than the active turn's own prompt.
+   */
+  recordPromptHook(sessionID: string, messageID: string, delivery: string): void {
+    const s = this.sessions.get(sessionID)
+    if (s?.activeTurn && !s.activeTurn.promptSettled && !s.activeTurn.abortedOnApiError && !s.activeTurn.steered) {
+      if (delivery === "steer") {
+        this.requestSteer(sessionID, messageID)
+      }
+      return
+    }
+    this.lastPromptHookBySession.delete(sessionID)
+    this.lastPromptHookBySession.set(sessionID, messageID)
+    if (this.lastPromptHookBySession.size > 256) {
+      const oldest = this.lastPromptHookBySession.keys().next().value
+      if (oldest !== undefined) this.lastPromptHookBySession.delete(oldest)
+    }
+  }
+
+  handleInboxSettled(sessionID: string, inboxID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (!s) return
+    this.rememberSettledInbox(s, inboxID)
+    s.activeTurn?.steerInboxIds?.delete(inboxID)
+  }
+
+  handleInboxCancelled(sessionID: string, inboxID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (!s) return
+    this.rememberSettledInbox(s, inboxID)
+    const turn = s.activeTurn
+    if (turn?.steerInboxIds) {
+      turn.steerInboxIds.delete(inboxID)
+      if (turn.steerInboxIds.size === 0) {
+        turn.steerPending = false
+      }
+    }
+  }
+
+  /**
+   * Requests a clean mid-turn yield so OpenCode's runner promotes a pending
+   * `delivery: "steer"` inbox item and resumes the same live ACP session with it.
+   * Yields immediately while thinking/streaming; waits for in-flight native tools
+   * to complete before yielding at the tool boundary.
+   */
+  requestSteer(sessionID: string, inboxID?: string): void {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s || !turn || turn.abortedOnApiError || turn.steered || turn.promptSettled) return
+    if (inboxID && (inboxID === turn.originPromptId || s.deliveredInboxIds?.has(inboxID))) return
+    if (inboxID && turn.steerInboxIds) {
+      turn.steerInboxIds.add(inboxID)
+    }
+    turn.steerPending = true
+    if (turn.activeNativeTools.size === 0 && turn.dispatchedCallIds.size === 0) {
+      this.yieldTurnForSteer(s, turn)
+    }
+  }
+
+  private yieldTurnForSteer(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.steered || turn.abortedOnApiError || turn.promptSettled) return
+    turn.steered = true
+    turn.steerPending = false
+    if (turn.flushTimer) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+    for (const call of turn.pendingMcpCalls.values()) {
+      if (!call.resolved) {
+        call.resolved = true
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+        call.resolve({
+          content: [{ type: "text", text: "Turn yielded for user steer." }],
+          isError: true,
+        })
+      } else {
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+      }
+    }
+    turn.pendingMcpCalls.clear()
+    turn.dispatchedCallIds.clear()
+
+    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+      s.proc.notifyCancel(s.acpSessionId)
+    }
+
+    this.closeOpenBlocks(turn)
+    this.finishUnconfirmedNativeTools(turn)
+    this.emitPart(turn, {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "steered" },
+      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+    })
+    const ctrl = this.detachController(turn)
+    try {
+      ctrl?.close()
+    } catch {}
+    if (s.activeTurn === turn) {
+      s.activeTurn = undefined
+    }
+    this.notifyChanged(s.sessionID)
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
@@ -2246,7 +2382,7 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError) return
+    if (!turn || turn.abortedOnApiError || turn.steered) return
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
@@ -2280,7 +2416,7 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      if (STREAMED_API_ERROR_PATTERN.test(text)) {
         turn.abortedOnApiError = true
         if (isGlobalBreakerError(text)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
@@ -2372,6 +2508,10 @@ export class SessionBridgeManager {
           return
         }
         if (kind !== "tool_call") return
+        if (turn.steerPending && turn.dispatchedCallIds.size === 0) {
+          this.yieldTurnForSteer(s, turn)
+          return
+        }
 
         this.closeOpenBlocks(turn)
         const rawInput = update.rawInput ?? update.args ?? {}
@@ -2423,6 +2563,12 @@ export class SessionBridgeManager {
           isError,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
+
+        // If a mid-turn steer arrived while this native tool was running, yield now at the tool boundary.
+        if (turn.steerPending && turn.activeNativeTools.size === 0 && turn.dispatchedCallIds.size === 0) {
+          this.yieldTurnForSteer(s, turn)
+          return
+        }
 
         // If any relayed OpenCode tool calls were waiting for this native tool to settle, flush them now!
         if (turn.pendingMcpCalls.size > 0) {
@@ -2550,6 +2696,273 @@ export class SessionBridgeManager {
     })
   }
 
+  /**
+   * Runs an auxiliary non-primary request (`/btw` `generate`, `compaction`,
+   * `title`) in a completely isolated, disposable `agy acp` process so it never
+   * collides with, interrupts, or mutates the active primary session.
+   */
+  private async runEphemeralStream(
+    modelID: string,
+    variant: string | undefined,
+    options: LanguageModelV3CallOptions,
+    sessionID: string,
+  ): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> {
+    await this.loadPersistedCooldown()
+    const activeCooldown = this.cooldownForModel(modelID)
+    if (activeCooldown) {
+      const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
+      return {
+        stream: this.createImmediateTextStream(
+          `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}) to protect your account from retry loops.`,
+          "circuit_open",
+        ),
+      }
+    }
+
+    const cwd = this.sessions.get(sessionID)?.cwd ?? this.defaultCwd
+    const systemTexts = options.prompt
+      .filter((m) => m.role === "system" && typeof m.content === "string" && m.content.trim().length > 0)
+      .map((m) => String(m.content).trim())
+    const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 24_000 })
+    if (systemTexts.length > 0) {
+      promptBlocks.unshift({ type: "text", text: `${systemTexts.join("\n\n")}\n` })
+    }
+
+    const target = resolveAcpModelTarget(this.catalog, modelID, variant)
+    let closed = false
+    let openTextId: string | undefined
+    let openReasoningId: string | undefined
+    let partSeq = 0
+    let acpSessionId: string | undefined
+    let proc: AcpProcess | undefined
+    let cleanupAbort: (() => void) | undefined
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        const safeEnqueue = (part: LanguageModelV3StreamPart) => {
+          if (closed) return
+          try {
+            controller.enqueue(part)
+          } catch {
+            closed = true
+          }
+        }
+        const closeBlocks = () => {
+          if (openReasoningId) {
+            safeEnqueue({
+              type: "reasoning-end",
+              id: openReasoningId,
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+            })
+            openReasoningId = undefined
+          }
+          if (openTextId) {
+            safeEnqueue({
+              type: "text-end",
+              id: openTextId,
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+            })
+            openTextId = undefined
+          }
+        }
+        const safeClose = () => {
+          if (closed) return
+          closed = true
+          cleanupAbort?.()
+          cleanupAbort = undefined
+          try {
+            controller.close()
+          } catch {}
+        }
+        const safeError = (err: Error) => {
+          if (closed) return
+          closed = true
+          cleanupAbort?.()
+          cleanupAbort = undefined
+          try {
+            controller.error(err)
+          } catch {}
+        }
+
+        safeEnqueue({ type: "stream-start", warnings: [] })
+
+        const disposeProc = async () => {
+          const p = proc
+          const sid = acpSessionId
+          proc = undefined
+          acpSessionId = undefined
+          if (!p) return
+          this.intentionallyDisposed.add(p)
+          this.activeProcs.delete(p)
+          try {
+            if (sid && !p.isClosed) {
+              await p.closeSession(sid)
+            }
+          } catch {}
+          try {
+            await p.dispose()
+          } catch {}
+        }
+
+        const onAbort = () => {
+          if (proc && !proc.isClosed && acpSessionId) {
+            proc.notifyCancel(acpSessionId)
+          }
+          safeError((options.abortSignal?.reason as Error | undefined) ?? new Error("Aborted"))
+          void disposeProc()
+        }
+        if (options.abortSignal) {
+          if (options.abortSignal.aborted) {
+            onAbort()
+            return
+          }
+          options.abortSignal.addEventListener("abort", onAbort, { once: true })
+          cleanupAbort = () => {
+            try {
+              options.abortSignal?.removeEventListener("abort", onAbort)
+            } catch {}
+          }
+        }
+
+        void (async () => {
+          try {
+            proc = this.createProcFn({
+              cwd,
+              dangerouslySkipPermissions: false,
+              onPermissionRequest: async () => ({ outcome: "cancelled" }),
+              onElicitation: async () => ({ action: "decline" }),
+              onUpdate: (_sid, update) => {
+                if (closed) return
+                const kind = update.sessionUpdate
+                if (kind === "agent_thought_chunk") {
+                  const text = (update.content as any)?.text
+                  if (typeof text !== "string" || text.length === 0) return
+                  if (!openReasoningId) {
+                    openReasoningId = `r_${++partSeq}`
+                    safeEnqueue({
+                      type: "reasoning-start",
+                      id: openReasoningId,
+                      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+                    })
+                  }
+                  safeEnqueue({ type: "reasoning-delta", id: openReasoningId, delta: text })
+                } else if (kind === "agent_message_chunk") {
+                  const text = (update.content as any)?.text
+                  if (typeof text !== "string" || text.length === 0) return
+                  if (openReasoningId) {
+                    safeEnqueue({
+                      type: "reasoning-end",
+                      id: openReasoningId,
+                      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+                    })
+                    openReasoningId = undefined
+                  }
+                  if (!openTextId) {
+                    openTextId = `t_${++partSeq}`
+                    safeEnqueue({
+                      type: "text-start",
+                      id: openTextId,
+                      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+                    })
+                  }
+                  safeEnqueue({ type: "text-delta", id: openTextId, delta: text })
+                }
+              },
+            })
+            this.activeProcs.add(proc)
+            await proc.initialize()
+            try {
+              await proc.authenticate()
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err)
+              if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+            }
+            const sess = await proc.newSession({ cwd, mcpServers: [] })
+            acpSessionId = String(sess?.sessionId ?? "")
+            if (!acpSessionId) throw new Error("ACP session/new returned no sessionId")
+            try {
+              await proc.setModel(acpSessionId, target.acpModelId)
+            } catch {
+              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
+              if (target.thoughtLevel) {
+                await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel).catch(() => {})
+              }
+            }
+            if (closed || this.disposed) return
+            const result = await proc.prompt(acpSessionId, promptBlocks, { signal: options.abortSignal })
+            if (closed) return
+            closeBlocks()
+            safeEnqueue({
+              type: "finish",
+              finishReason: {
+                unified: result?.stopReason === "max_tokens" ? "length" : "stop",
+                raw: result?.stopReason ?? "end_turn",
+              },
+              usage: buildUsage(result?.usage),
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+            })
+            safeClose()
+          } catch (err) {
+            if (closed) return
+            const error = err instanceof Error ? err : new Error(String(err))
+            if (API_ERROR_ABORT_PATTERN.test(error.message) || isStructuredQuotaError(err)) {
+              const bucket = isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID)
+              this.tripCircuitBreaker(error.message, bucket)
+              closeBlocks()
+              const tid = `t_${++partSeq}`
+              safeEnqueue({ type: "text-start", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
+              safeEnqueue({
+                type: "text-delta",
+                id: tid,
+                delta: `Antigravity ACP halted on upstream API error:\n${error.message}`,
+              })
+              safeEnqueue({ type: "text-end", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
+              safeEnqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: bucket === "global" ? "api_error_halted" : "quota_cooldown" },
+                usage: buildUsage(),
+                providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
+              })
+              safeClose()
+            } else {
+              safeError(error)
+            }
+          } finally {
+            await disposeProc()
+          }
+        })()
+      },
+      cancel: () => {
+        if (!closed) {
+          closed = true
+          cleanupAbort?.()
+          cleanupAbort = undefined
+          if (proc && !proc.isClosed && acpSessionId) {
+            proc.notifyCancel(acpSessionId)
+          }
+          const p = proc
+          const sid = acpSessionId
+          proc = undefined
+          acpSessionId = undefined
+          if (p) {
+            this.intentionallyDisposed.add(p)
+            this.activeProcs.delete(p)
+            void (async () => {
+              try {
+                if (sid && !p.isClosed) await p.closeSession(sid)
+              } catch {}
+              try {
+                await p.dispose()
+              } catch {}
+            })()
+          }
+        }
+      },
+    })
+
+    return { stream }
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -2599,7 +3012,11 @@ export class SessionBridgeManager {
         }
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
+        const rawKind = String(hdrs["x-opencode-request-kind"] ?? "").trim()
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        if (rawKind.length > 0 && rawKind !== "primary") {
+          return bridge.runEphemeralStream(modelID, variant, options, sessionID)
+        }
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -2897,11 +3314,13 @@ export class SessionBridgeManager {
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
-           activeNativeTools: new Map(),
+          activeNativeTools: new Map(),
           relayedUpdateIds: new Set(),
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
+          originPromptId: bridge.lastPromptHookBySession.get(sessionID),
+          steerInboxIds: new Set(),
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn
@@ -2934,7 +3353,7 @@ export class SessionBridgeManager {
           s.settlingPrompt = tracked
           pending
             .then((res) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
+              if (turn.abortedOnApiError || turn.steered || bridge.disposed) return
               if (consumedPreambleSessionId !== undefined) {
                 // Fire-and-forget like before: settling has happened, and an
                 // await here would delay turn teardown by storage round-trips.
@@ -2966,7 +3385,7 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
+              if (turn.abortedOnApiError || turn.steered || bridge.disposed) return
               if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.
@@ -2976,7 +3395,7 @@ export class SessionBridgeManager {
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
 
-              if (API_ERROR_ABORT_PATTERN.test(error.message)) {
+              if (API_ERROR_ABORT_PATTERN.test(error.message) || isStructuredQuotaError(err)) {
                 turn.abortedOnApiError = true
                 if (isGlobalBreakerError(error.message)) {
                   // Fatal/auth-level: trip the global breaker and tear the session down.

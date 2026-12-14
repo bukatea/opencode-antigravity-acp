@@ -224,11 +224,28 @@ export default Plugin.define({
         )
       }
 
-      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
+      // Track prompt admission synchronously so mid-turn steer messages yield cleanly
+      // without ever racing the current turn's own origin prompt.
+      yield* ctx.session.hook("prompt", (input) =>
+        Effect.sync(() => {
+          bridge.recordPromptHook(input.sessionID, input.messageID, input.delivery)
+        }),
+      )
+
+      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly,
+      // and yield active ACP turns at safe tool boundaries when a steer inbox item arrives.
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.deleted",
+              "session.inbox.enqueued",
+              "session.inbox.delivery.changed",
+              "session.inbox.delivered",
+              "session.inbox.cancelled",
+            ],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
@@ -239,6 +256,38 @@ export default Plugin.define({
               return Effect.promise(async () => {
                 if (evt.type === "session.deleted") {
                   await bridge.deleteSession(sid)
+                  return
+                }
+                if (evt.type === "session.inbox.delivered") {
+                  const inboxID = evt?.data?.inboxID
+                  if (typeof inboxID === "string" && inboxID.length > 0) {
+                    bridge.handleInboxSettled(sid, inboxID)
+                  }
+                  return
+                }
+                if (evt.type === "session.inbox.cancelled") {
+                  const inboxID = evt?.data?.inboxID
+                  if (typeof inboxID === "string" && inboxID.length > 0) {
+                    bridge.handleInboxCancelled(sid, inboxID)
+                  }
+                  return
+                }
+                if (evt.type === "session.inbox.delivery.changed") {
+                  const inboxID = evt?.data?.inboxID
+                  const delivery = evt?.data?.delivery
+                  if (delivery === "steer") {
+                    bridge.requestSteer(sid, typeof inboxID === "string" ? inboxID : undefined)
+                  } else if (typeof inboxID === "string" && inboxID.length > 0) {
+                    bridge.handleInboxCancelled(sid, inboxID)
+                  }
+                  return
+                }
+                if (evt.type === "session.inbox.enqueued") {
+                  const inboxID = evt?.data?.inboxID
+                  const delivery = evt?.data?.item?.delivery
+                  if (delivery === "steer") {
+                    bridge.requestSteer(sid, typeof inboxID === "string" ? inboxID : undefined)
+                  }
                   return
                 }
                 await bridge.handleInterrupt(
