@@ -23,12 +23,16 @@ const examples = [
   ["read_file", "read", { Path: "/repo/a" }, "read", { filePath: "/repo/a" }],
   ["view_file", undefined, { target_file: "/repo/a", start_line: 3 },
     "read", { filePath: "/repo/a", offset: 3 }],
+  ["write_file", "edit", { Path: "/repo/a", Content: "hello" },
+    "write", { filePath: "/repo/a", content: "hello" }],
   ["write_to_file", "edit", { TargetFile: "/repo/a", CodeContent: "" },
     "write", { filePath: "/repo/a", content: "" }],
   ["edit_file", "edit", { TargetFile: "/repo/a", TargetContent: "before", ReplacementContent: "" },
     "edit", { filePath: "/repo/a", oldString: "before", newString: "" }],
   ["edit_file", "edit", { Path: "/repo/a", Target: "before", Replacement: "after" },
     "edit", { filePath: "/repo/a", oldString: "before", newString: "after" }],
+  ["edit_file", "edit", { Path: "/repo/a", Edits: [{ Target: "old1", Replacement: "new1" }, { Target: "old2", Replacement: "new2" }] },
+    "edit", { filePath: "/repo/a", oldString: "old1", newString: "new1" }],
   ["replace_file_content", "edit", { path: "/repo/a", old_string: "a", new_string: "b" },
     "edit", { filePath: "/repo/a", oldString: "a", newString: "b" }],
   ["multi_replace_file_content", "edit", {
@@ -44,6 +48,10 @@ const examples = [
     "webfetch", { url: "https://example.com" }],
   ["search_web", "search", { url: "https://example.com" },
     "webfetch", { url: "https://example.com" }],
+  ["search_web", "search", { query: "opencode steering" },
+    "websearch", { query: "opencode steering" }],
+  ["update_steps", undefined, { steps: [{ title: "Fix map", status: "in_progress" }, { title: "Ship", status: "done" }, { title: "Skip", status: "skipped" }] },
+    "todowrite", { todos: [{ content: "Fix map", status: "in_progress" }, { content: "Ship", status: "completed" }, { content: "Skip", status: "cancelled" }] }],
   ["unnamed", "EXECUTE", { command_line: "pwd", title: "Directory", cwd: "/repo" },
     "bash", { command: "pwd", description: "Directory", workdir: "/repo" }],
   ["unnamed", "read", { file_path: "/repo/a", startLine: 1, endLine: 5 },
@@ -87,7 +95,7 @@ test("complete required fields omit raw input even with extra or partial optiona
 test("missing required fields fall back to acp_<name> with raw input unchanged", () => {
   const command = { WaitMsBeforeAsync: 1_000, toolSummary: "Print directory" }
   const edit = { Path: "/repo/a", Target: "before" }
-  const search = { Query: "example" }
+  const search = { domain: "example.com" }
   const write = { TargetFile: "/repo/a" }
   expect(mapNativeTool("run_command", "execute", command)).toEqual({ toolName: "acp_run_command", input: command })
   expect(mapNativeTool("edit_file", "edit", edit)).toEqual({ toolName: "acp_edit_file", input: edit })

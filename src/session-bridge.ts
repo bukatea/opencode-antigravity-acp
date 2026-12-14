@@ -502,6 +502,7 @@ export class SessionBridgeManager {
   private readonly defaultAuthMethod?: AcpAuthMethodId
   private readonly defaultAgyBin?: string
   private readonly defaultAgyHome?: string
+  private readonly defaultIncludeDefaultCustomizations?: boolean
   /** Bounded map of latest prompt messageID per session (captured before first ACP turn too). */
   private lastPromptHookBySession = new Map<string, string>()
 
@@ -519,6 +520,7 @@ export class SessionBridgeManager {
       readonly defaultAuthMethod?: AcpAuthMethodId
       readonly defaultAgyBin?: string
       readonly defaultAgyHome?: string
+      readonly defaultIncludeDefaultCustomizations?: boolean
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -538,6 +540,19 @@ export class SessionBridgeManager {
     this.defaultAgyHome =
       options?.defaultAgyHome ??
       (process.env.ANTIGRAVITY_ACP_HOME?.trim() || rawOptHome || undefined)
+    const envCustom = process.env.ANTIGRAVITY_ACP_INCLUDE_DEFAULT_CUSTOMIZATIONS?.trim().toLowerCase()
+    const envIncludeCustom =
+      envCustom === "false" || envCustom === "off" || envCustom === "0"
+        ? false
+        : envCustom === "true" || envCustom === "on" || envCustom === "1"
+          ? true
+          : undefined
+    const optIncludeCustom =
+      typeof ctx.options?.includeDefaultCustomizations === "boolean"
+        ? ctx.options.includeDefaultCustomizations
+        : undefined
+    this.defaultIncludeDefaultCustomizations =
+      options?.defaultIncludeDefaultCustomizations ?? envIncludeCustom ?? optIncludeCustom
     this.discoverModelsFn =
       options?.discoverModels ??
       ((cwd) =>
@@ -554,6 +569,8 @@ export class SessionBridgeManager {
           binaryPath: opts.binaryPath ?? this.defaultAgyBin,
           authMethod: opts.authMethod ?? this.defaultAuthMethod,
           homeDir: opts.homeDir ?? this.defaultAgyHome,
+          includeDefaultCustomizations:
+            opts.includeDefaultCustomizations ?? this.defaultIncludeDefaultCustomizations,
         }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.defaultCodeModeEnabled = options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options)

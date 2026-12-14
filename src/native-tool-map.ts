@@ -35,7 +35,7 @@ const toolMappings: readonly ToolMapping[] = [
     },
   },
   {
-    names: ["write_to_file"], kind: "edit", kindRequiresField: "content", toolName: "write",
+    names: ["write_file", "write_to_file"], kind: "edit", kindRequiresField: "content", toolName: "write",
     fields: {
       content: { aliases: ["CodeContent", "content"], required: true },
       filePath: { aliases: ["TargetFile", "path"], required: true },
@@ -43,7 +43,7 @@ const toolMappings: readonly ToolMapping[] = [
   },
   {
     names: ["edit_file", "replace_file_content", "multi_replace_file_content"], kind: "edit", toolName: "edit",
-    firstChunk: ["ReplacementChunks", "chunks"],
+    firstChunk: ["Edits", "ReplacementChunks", "chunks"],
     fields: {
       filePath: { aliases: ["TargetFile", "path"], required: true },
       oldString: { aliases: ["TargetContent", "old_string", "Target"], fromChunk: true, required: true },
@@ -69,8 +69,12 @@ const toolMappings: readonly ToolMapping[] = [
     fields: { path: { aliases: ["DirectoryPath", "path"], required: true } },
   },
   {
-    names: ["read_url_content", "search_web"], kind: "fetch", toolName: "webfetch",
+    names: ["read_url_content"], kind: "fetch", toolName: "webfetch",
     fields: { url: { aliases: ["Url", "url"], required: true } },
+  },
+  {
+    names: ["search_web"], toolName: "websearch",
+    fields: { query: { aliases: ["query", "Query"], required: true } },
   },
 ]
 
@@ -95,6 +99,16 @@ function fields(value: unknown) {
   }
 }
 
+const STEP_STATUS_MAP: Readonly<Record<string, "pending" | "in_progress" | "completed" | "cancelled">> = {
+  pending: "pending",
+  in_progress: "in_progress",
+  done: "completed",
+  completed: "completed",
+  skipped: "cancelled",
+  failed: "cancelled",
+  cancelled: "cancelled",
+}
+
 /** Translate provider-executed tool args for display, not for local execution. */
 export function mapNativeTool(name: string, kind: string | undefined, rawInput: unknown): {
   toolName: string
@@ -106,6 +120,31 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
   const normalizedName = name.toLowerCase()
   const normalizedKind = kind?.toLowerCase()
   const args = fields(rawInput)
+
+  if (normalizedName === "update_steps") {
+    const rawSteps = args.array("steps")
+    if (rawSteps && rawSteps.length > 0) {
+      const todos: Array<{ content: string; status: "pending" | "in_progress" | "completed" | "cancelled" }> = []
+      for (const item of rawSteps) {
+        const s = fields(item)
+        const content = s.string("title", "content")
+        const rawStatus = s.string("status")?.toLowerCase() ?? "pending"
+        if (!content) return legacy
+        todos.push({ content, status: STEP_STATUS_MAP[rawStatus] ?? "pending" })
+      }
+      return { toolName: "todowrite", input: { todos } }
+    }
+    return legacy
+  }
+
+  if (normalizedName === "search_web") {
+    const url = args.string("Url", "url")
+    if (url !== undefined) return { toolName: "webfetch", input: { url } }
+    const query = args.string("query", "Query")
+    if (query !== undefined) return { toolName: "websearch", input: { query } }
+    return legacy
+  }
+
   const mapping = toolMappings.find((row) => row.names.includes(normalizedName))
     ?? toolMappings.find((row) => normalizedKind !== undefined && row.kind === normalizedKind
       && (row.kindRequiresField === undefined

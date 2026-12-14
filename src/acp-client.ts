@@ -396,6 +396,7 @@ export interface AcpProcessOptions {
   readonly binaryPath?: string
   readonly authMethod?: AcpAuthMethodId
   readonly homeDir?: string
+  readonly includeDefaultCustomizations?: boolean
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -547,6 +548,9 @@ export class AcpProcess {
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
+    if (options.includeDefaultCustomizations === false) {
+      args.push("--include-default-customizations=false")
+    }
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }
