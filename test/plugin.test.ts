@@ -23,6 +23,7 @@ import {
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  extractCompactionCheckpointFingerprint,
   extractSafeAcpContext,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
@@ -4127,5 +4128,215 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
         }),
       ),
     )
+  })
+})
+
+describe("post-compaction ACP session reset (breaks compaction loop)", () => {
+  const CHECKPOINT_1 =
+    "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n## Objective\nFirst checkpoint\n</summary>\n</conversation-checkpoint>"
+  const CHECKPOINT_2 =
+    "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n## Objective\nSecond checkpoint\n</summary>\n</conversation-checkpoint>"
+
+  test("extractCompactionCheckpointFingerprint ignores casual prose and tracks latest real checkpoint", () => {
+    expect(
+      extractCompactionCheckpointFingerprint([
+        { role: "user", content: [{ type: "text", text: "Explain how <conversation-checkpoint> tags work" }] },
+      ] as any),
+    ).toBeUndefined()
+
+    const fp1 = extractCompactionCheckpointFingerprint([
+      { role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] },
+    ] as any)
+    expect(fp1).toBeDefined()
+
+    const fp1Again = extractCompactionCheckpointFingerprint([
+      { role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Done" }],
+        providerOptions: { "antigravity-acp": { acp: true } },
+      },
+      { role: "user", content: [{ type: "text", text: "Follow-up" }] },
+    ] as any)
+    expect(fp1Again).toBe(fp1)
+
+    const fp2 = extractCompactionCheckpointFingerprint([
+      { role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] },
+      { role: "user", content: [{ type: "text", text: CHECKPOINT_2 }] },
+    ] as any)
+    expect(fp2).toBeDefined()
+    expect(fp2).not.toBe(fp1)
+
+    const fpSummary = extractCompactionCheckpointFingerprint([
+      { role: "assistant", content: [{ type: "text", text: "[Prior conversation summary]\nCompacted state" }] },
+    ] as any)
+    expect(fpSummary).toBeDefined()
+  })
+
+  test("compaction soft-resets the stale ACP session once and clears pre-compaction context usage", async () => {
+    const SID = "ses-compaction-loop"
+    const store = new Map<string, unknown>()
+    const ctx: any = makeMockCtx()
+    ctx.storage = {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => Effect.sync(() => void store.delete(k)),
+    }
+
+    let primaryProcSpawns = 0
+    let sessionSeq = 0
+    const closedSessions: string[] = []
+    const promptLog: Array<{ sid: string; blocks: any[] }> = []
+
+    const createProc = (opts: any) => {
+      let currentSid = ""
+      let isEphemeral = false
+      return {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => {
+          const id = `acp-${++sessionSeq}`
+          currentSid = id
+          if (opts.onExit) {
+            primaryProcSpawns = Math.max(primaryProcSpawns, 1)
+          } else {
+            isEphemeral = true
+          }
+          return { sessionId: id }
+        },
+        resumeSession: async (params: any) => {
+          currentSid = params.sessionId
+          return { sessionId: params.sessionId }
+        },
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async (sid: string) => {
+          closedSessions.push(sid)
+        },
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          promptLog.push({ sid, blocks })
+          if (isEphemeral) {
+            opts.onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Compacted summary" },
+            })
+            return { stopReason: "end_turn", usage: { inputTokens: 20_000, outputTokens: 1_000 } }
+          }
+          // Pre-compaction session (acp-1) reports 481k used; fresh post-compaction sessions report 22k.
+          const used = sid === "acp-1" ? 481_114 : 22_000
+          opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used })
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `reply from ${sid}` },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {},
+      } as any
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+
+    // Turn 1: initial turn on acp-1 reports 481,114 input tokens.
+    const t1 = await readAllParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "Initial work" }] }],
+          headers: { "x-opencode-session-id": SID },
+        } as any)
+      ).stream,
+    )
+    expect(t1.find((p) => p.type === "finish")?.usage?.inputTokens?.total).toBe(481_114)
+    expect(promptLog.at(-1)?.sid).toBe("acp-1")
+
+    // Ephemeral compaction runs in its own disposable proc (acp-2).
+    const comp = await readAllParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "Summarize history" }] }],
+          headers: { "x-opencode-session-id": SID, "x-opencode-request-kind": "compaction" },
+        } as any)
+      ).stream,
+    )
+    expect(comp.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+
+    // Turn 2: first primary turn after compaction must close acp-1, start fresh acp-3 on same proc, and report 22k (not 481k!).
+    const t2 = await readAllParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] }],
+          headers: { "x-opencode-session-id": SID },
+        } as any)
+      ).stream,
+    )
+    expect(closedSessions).toContain("acp-1")
+    expect(promptLog.at(-1)?.sid).toBe("acp-3")
+    expect(t2.find((p) => p.type === "finish")?.usage?.inputTokens?.total).toBe(22_000)
+
+    // Turn 3: subsequent turn with the SAME checkpoint stays on acp-3 without resetting again.
+    const t3 = await readAllParts(
+      (
+        await lm.doStream({
+          prompt: [
+            { role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] },
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "reply from acp-3" }],
+              providerOptions: { "antigravity-acp": { acp: true } },
+            },
+            { role: "user", content: [{ type: "text", text: "Next step" }] },
+          ],
+          headers: { "x-opencode-session-id": SID },
+        } as any)
+      ).stream,
+    )
+    expect(promptLog.at(-1)?.sid).toBe("acp-3")
+    expect(t3.find((p) => p.type === "finish")?.usage?.inputTokens?.total).toBe(22_000)
+
+    // Reload bridge sharing the same storage: Turn 4 with SAME checkpoint resumes acp-3 (no spurious reset).
+    await bridge.disposeAll()
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+    await readAllParts(
+      (
+        await lm2.doStream({
+          prompt: [
+            { role: "user", content: [{ type: "text", text: CHECKPOINT_1 }] },
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "reply from acp-3" }],
+              providerOptions: { "antigravity-acp": { acp: true } },
+            },
+            { role: "user", content: [{ type: "text", text: "After reload" }] },
+          ],
+          headers: { "x-opencode-session-id": SID },
+        } as any)
+      ).stream,
+    )
+    expect(promptLog.at(-1)?.sid).toBe("acp-3")
+
+    // Turn 5: a NEW compaction checkpoint (even without an ACP compaction turn) resets acp-3 -> acp-4.
+    await readAllParts(
+      (
+        await lm2.doStream({
+          prompt: [
+            { role: "user", content: [{ type: "text", text: CHECKPOINT_2 }] },
+            { role: "user", content: [{ type: "text", text: "Continue after second compaction" }] },
+          ],
+          headers: { "x-opencode-session-id": SID },
+        } as any)
+      ).stream,
+    )
+    expect(closedSessions).toContain("acp-3")
+    expect(promptLog.at(-1)?.sid).toBe("acp-4")
+    expect(promptLog.at(-1)?.blocks.map((b: any) => b.text).join("\n")).toContain("Second checkpoint")
+    expect(primaryProcSpawns).toBe(1)
+
+    await bridge2.disposeAll()
   })
 })

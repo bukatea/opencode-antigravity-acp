@@ -33,6 +33,7 @@ import {
   STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
@@ -199,6 +200,17 @@ interface BridgeSession {
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   lastContextUsed?: number
+  /**
+   * Set when an ephemeral `compaction` request finishes cleanly for this
+   * session, forcing the next primary turn to soft-reset the pre-compaction
+   * ACP session so `agy` does not keep reporting pre-compaction context usage.
+   */
+  pendingCompactionReset?: boolean
+  /**
+   * Fingerprint of the latest compaction checkpoint already seeded into the
+   * current `acpSessionId` (mirrored in storage across plugin reloads).
+   */
+  lastCompactionFingerprint?: string
   /** Latest prompt messageID observed synchronously via session.hook("prompt"). */
   lastPromptHookId?: string
   /** Bounded set of recently settled/cancelled inbox IDs so async events can't re-trigger steer. */
@@ -221,6 +233,7 @@ interface WarmSpare {
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
+const COMPACTION_STORAGE_KEY_PREFIX = "antigravity-acp:compaction:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -1147,6 +1160,8 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
+        s.pendingCompactionReset = undefined
+        s.lastCompactionFingerprint = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1244,6 +1259,8 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
+        s.pendingCompactionReset = undefined
+        s.lastCompactionFingerprint = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1650,6 +1667,28 @@ export class SessionBridgeManager {
     } catch {}
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+    try {
+      await Effect.runPromise(this.ctx.storage.remove(`${COMPACTION_STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+  }
+
+  private async runCompactionFingerprintGet(sessionID: string): Promise<string | undefined> {
+    try {
+      const val = await Effect.runPromise(
+        this.ctx.storage.get(`${COMPACTION_STORAGE_KEY_PREFIX}${sessionID}`),
+      )
+      return typeof val === "string" && val.length > 0 ? val : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private async runCompactionFingerprintSet(sessionID: string, fingerprint: string): Promise<void> {
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(`${COMPACTION_STORAGE_KEY_PREFIX}${sessionID}`, fingerprint),
+      )
     } catch {}
   }
 
@@ -2822,6 +2861,7 @@ export class SessionBridgeManager {
     variant: string | undefined,
     options: LanguageModelV3CallOptions,
     sessionID: string,
+    requestKind?: string,
   ): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> {
     await this.loadPersistedCooldown()
     const activeCooldown = this.cooldownForModel(modelID)
@@ -3018,6 +3058,12 @@ export class SessionBridgeManager {
             if (closed || this.disposed) return
             const result = await proc.prompt(acpSessionId, promptBlocks, { signal: options.abortSignal })
             if (closed) return
+            if (requestKind === "compaction") {
+              const primary = this.sessions.get(sessionID)
+              if (primary) {
+                primary.pendingCompactionReset = true
+              }
+            }
             closeBlocks()
             safeEnqueue({
               type: "finish",
@@ -3151,7 +3197,7 @@ export class SessionBridgeManager {
         const rawKind = String(hdrs["x-opencode-request-kind"] ?? "").trim()
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         if (rawKind.length > 0 && rawKind !== "primary") {
-          return bridge.runEphemeralStream(modelID, variant, options, sessionID)
+          return bridge.runEphemeralStream(modelID, variant, options, sessionID, rawKind)
         }
         const s = bridge.getOrCreateSession(sessionID)
 
@@ -3348,12 +3394,35 @@ export class SessionBridgeManager {
 
         // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
         // Normal ACP-to-ACP flow (no unseen non-ACP turns) uses the raw thin
-        // prompt; switching back after normal-model turns starts a fresh agy
-        // session on the SAME live proc (no respawn/re-auth) and sends a
-        // plain-text-only handoff (no tool/reasoning replay).
+        // prompt; switching back after normal-model turns OR resuming after an
+        // OpenCode compaction starts a fresh agy session on the SAME live proc
+        // (no respawn/re-auth) and seeds it with the compacted / plain-text
+        // handoff so `agy` never carries over pre-compaction context usage.
+        const compactionFingerprint = extractCompactionCheckpointFingerprint(options.prompt)
+        const appliedCompactionFingerprint =
+          s.lastCompactionFingerprint ?? (await bridge.runCompactionFingerprintGet(sessionID))
+        if (appliedCompactionFingerprint !== undefined && s.lastCompactionFingerprint === undefined) {
+          s.lastCompactionFingerprint = appliedCompactionFingerprint
+        }
+        const needsCompactionReset =
+          s.pendingCompactionReset === true ||
+          (compactionFingerprint !== undefined &&
+            compactionFingerprint !== appliedCompactionFingerprint)
         const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
         if (needsHandoff) {
           await bridge.softResetForHandoff(sessionID)
+          s.pendingCompactionReset = undefined
+        } else if (needsCompactionReset) {
+          const hasExistingSession =
+            s.acpSessionId !== undefined ||
+            s.startLock !== undefined ||
+            (await bridge.runStorageGet(sessionID)) !== undefined
+          if (hasExistingSession) {
+            await bridge.softResetForHandoff(sessionID)
+          } else {
+            s.lastContextUsed = undefined
+          }
+          s.pendingCompactionReset = undefined
         }
 
         // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
@@ -3463,10 +3532,17 @@ export class SessionBridgeManager {
           // on its first real turn.
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
+        if (compactionFingerprint !== undefined && s.lastCompactionFingerprint !== compactionFingerprint) {
+          s.lastCompactionFingerprint = compactionFingerprint
+          await bridge.runCompactionFingerprintSet(sessionID, compactionFingerprint)
+        }
         options.abortSignal?.throwIfAborted()
+        const handoffMaxChars = needsCompactionReset ? 32_000 : 16_000
         const promptBlocks =
-          needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
+          needsHandoff ||
+          (needsCompactionReset && nonSystemTurnCount > 1) ||
+          (hadFreshStart && nonSystemTurnCount > 1)
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: handoffMaxChars })
             : buildThinAcpPromptBlocks(options.prompt)
 
         const turn: ActiveTurn = {

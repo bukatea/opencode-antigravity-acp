@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
@@ -612,7 +613,7 @@ export function buildTextOnlyHandoffPromptBlocks(
     lastUserIdx--
   }
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const priorMsgs = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -754,6 +755,54 @@ export function extractSafeAcpContext(systemParts: ReadonlyArray<any>): string {
   if (sections.length === 0) return ""
 
   return stripUnsafeInternalLines(sections.join("\n\n"))
+}
+
+/**
+ * Extracts a stable SHA-256 fingerprint of the latest OpenCode compaction
+ * checkpoint present in `prompt`, or `undefined` when no compaction checkpoint
+ * is present.
+ *
+ * OpenCode represents compacted history either as a `<conversation-checkpoint>`
+ * wrapper containing `<summary>` / "The following is a summary" (normal auto-
+ * or manual-compaction turns) or as a native `{ type: "compaction" }` part
+ * rewritten by `sanitizeForAcpModel` to `[Prior conversation summary]\n...` or
+ * `[Prior conversation checkpoint]`.
+ *
+ * Comparing this fingerprint against the last compaction already applied to the
+ * live ACP session lets the bridge soft-reset `agy acp` exactly once per
+ * compaction (breaking the post-compaction token-carryover loop) while leaving
+ * subsequent turns on the fresh compacted session untouched — even across
+ * plugin reloads, server restarts, or compactions executed on another provider.
+ */
+const CONVERSATION_CHECKPOINT_RE =
+  /<conversation-checkpoint>[\s\S]*?(?:<summary>|The following is a summary)[\s\S]*?(?:<\/conversation-checkpoint>|$)/g
+
+export function extractCompactionCheckpointFingerprint(
+  prompt: LanguageModelV3Prompt,
+): string | undefined {
+  let latestCheckpoint: string | undefined
+  for (const msg of prompt) {
+    if (msg.role === "system" || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object" || part.type !== "text") continue
+      const text = typeof (part as any).text === "string" ? (part as any).text : ""
+      if (!text) continue
+      CONVERSATION_CHECKPOINT_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = CONVERSATION_CHECKPOINT_RE.exec(text)) !== null) {
+        latestCheckpoint = match[0]
+      }
+      const trimmed = text.trim()
+      if (
+        trimmed.startsWith("[Prior conversation summary]\n") ||
+        trimmed === "[Prior conversation checkpoint]"
+      ) {
+        latestCheckpoint = trimmed
+      }
+    }
+  }
+  if (!latestCheckpoint) return undefined
+  return createHash("sha256").update(latestCheckpoint).digest("hex").slice(0, 32)
 }
 
 /**
