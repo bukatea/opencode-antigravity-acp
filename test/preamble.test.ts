@@ -256,6 +256,8 @@ test("a same-process tool-set refresh sends a preamble only on the replacement's
   writeFileSync(preamblePath, "opening")
   const { bridge, prompts, newSessions, send, warmInstalled } = mockBridge()
   try {
+    // Pure ACP has no tool list to refresh, regardless of the host's default.
+    await bridge.setCodeMode(sessionID, true)
     await bridge.warmSession(sessionID)
     await warmInstalled
     bridge.updateContextSnapshot(sessionID, {

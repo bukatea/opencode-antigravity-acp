@@ -177,6 +177,8 @@ interface BridgeSession {
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
+  /** Serialize primary stream setup, not the lifetime of the returned stream. */
+  primaryStart?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
   /**
@@ -276,12 +278,8 @@ class AcpResumeFailedError extends Error {
   }
 }
 
-/**
- * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
- * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
- * resetSession (never a session with an active turn or an in-flight start).
- */
-const MAX_IDLE_WARMED_SESSIONS = 2
+// Pre-warms and finished turns share one budget per bridge.
+const MAX_IDLE_SESSIONS = 2
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
@@ -554,13 +552,8 @@ export class SessionBridgeManager {
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
-  /**
-   * OpenCode session IDs whose proc was installed by a background warm and
-   * which have not run a real turn yet (LRU order, oldest first). Bounded by
-   * MAX_IDLE_WARMED_SESSIONS so clicking across sessions can't accumulate
-   * unbounded idle `agy acp` children.
-   */
-  private warmedIdleSessions: string[] = []
+  private idleSessions = new Set<BridgeSession>() // oldest idle first
+  private retirements = new Set<Promise<void>>()
   private readonly readPreamble: typeof readAcpPreamble
   private readonly defaultCodeModeEnabled: boolean
   private readonly defaultAuthMethod?: AcpAuthMethodId
@@ -952,7 +945,7 @@ export class SessionBridgeManager {
         // reinstalling behind the reset. markFreshHandoff arms the text-handoff
         // restore in case resume fails and the fresh session owns no history.
         void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
-          .then(() => this.trackWarmedIdle(sessionID))
+          .then(() => this.trackIdle(s))
           .catch(() => {})
       }
       return this.getState(sessionID)
@@ -1022,55 +1015,70 @@ export class SessionBridgeManager {
     return this.warmSpareLock
   }
 
-  private async trackWarmedIdle(sessionID: string): Promise<void> {
-    if (this.disposed) return
-    const s = this.sessions.get(sessionID)
-    // Only genuinely idle warmed sessions count: an in-flight start, a live
-    // turn, a foreground reservation, a dead proc, or a torn-down session
-    // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
-    this.untrackWarmedIdle(sessionID)
-    this.warmedIdleSessions.push(sessionID)
-    while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
-      const victimID = this.warmedIdleSessions.find((id) => {
-        const v = this.sessions.get(id)
-        return (
-          !!v &&
-          !v.activeTurn &&
-          !v.startLock &&
-          !(v.foregroundCount && v.foregroundCount > 0) &&
-          v.proc &&
-          !v.proc.isClosed
-        )
-      })
-      if (!victimID) break
-      // Re-verify immediately before teardown so a turn that just started is
-      // never interrupted by eviction.
-      const victim = this.sessions.get(victimID)
-      if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
-      this.untrackWarmedIdle(victimID)
-      try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
+  private canRetire(s: BridgeSession): boolean {
+    return !this.disposed && this.sessions.get(s.sessionID) === s &&
+      !!s.proc && !s.proc.isClosed && !s.activeTurn &&
+      !s.startLock && !s.resetLock && !s.foregroundCount
+  }
+
+  private trackIdle(s: BridgeSession): void {
+    if (!this.canRetire(s)) return
+    if (s.settlingPrompt && s.proc) {
+      // Cancellation and steering can end the stream before the prompt settles.
+      // If no follow-up arrives, apply the same bounded recovery as doStream.
+      const proc = s.proc
+      const settling = s.settlingPrompt
+      const timer = setTimeout(() => {
+        if (s.proc === proc && s.settlingPrompt === settling && this.canRetire(s)) {
+          void this.retireProcess(s, proc, "wedged")
         }
-      } catch {}
+      }, SETTLING_PROMPT_TIMEOUT_MS)
+      timer.unref?.()
+      void settling.then(() => {
+        clearTimeout(timer)
+        if (s.proc === proc && !s.settlingPrompt) this.trackIdle(s)
+      })
+      return
+    }
+    this.idleSessions.delete(s)
+    this.idleSessions.add(s)
+    for (const victim of this.idleSessions) {
+      if (this.idleSessions.size <= MAX_IDLE_SESSIONS) break
+      if (!this.canRetire(victim) || victim.settlingPrompt || !victim.proc) continue
+      this.retireProcess(victim, victim.proc, "idle")
     }
   }
 
-  private untrackWarmedIdle(sessionID: string): void {
-    const idx = this.warmedIdleSessions.indexOf(sessionID)
-    if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+  private retireProcess(s: BridgeSession, proc: AcpProcess, reason: "idle" | "wedged"): Promise<void> {
+    // Detach synchronously. Normal eviction preserves the resume ID, history and
+    // last model (for cooldown display). Only a timed-out cancellation goes fresh.
+    this.idleSessions.delete(s)
+    this.intentionallyDisposed.add(proc)
+    this.activeProcs.delete(proc)
+    s.proc = undefined
+    if (reason === "wedged") {
+      s.acpSessionId = undefined
+      s.settlingPrompt = undefined
+      s.lastError = "Previous Antigravity prompt did not settle in time; a fresh session is required."
+    }
+    // A return to this thread must wait for the old owner to release it.
+    const retirement = Promise.allSettled([
+      proc.dispose(),
+      reason === "wedged" ? this.runStorageRemove(s.sessionID) : undefined,
+    ]).then(() => {
+      this.retirements.delete(retirement)
+      if (s.resetLock === retirement) s.resetLock = undefined
+    })
+    s.resetLock = retirement
+    this.retirements.add(retirement)
+    this.notifyChanged(s.sessionID)
+    return retirement
+  }
+
+  private releaseTurn(s: BridgeSession, turn: ActiveTurn): void {
+    if (s.activeTurn !== turn) return
+    s.activeTurn = undefined
+    this.trackIdle(s)
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -1094,11 +1102,16 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+      this.idleSessions.delete(s)
+      s.foregroundCount = (s.foregroundCount ?? 0) + 1
       try {
         await s.proc.setMode(s.acpSessionId, mode)
         s.lastModeApplied = mode
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
+      } finally {
+        s.foregroundCount--
+        this.trackIdle(s)
       }
     }
     this.notifyChanged(sessionID)
@@ -1136,9 +1149,7 @@ export class SessionBridgeManager {
       })
       const prevReset = s.resetLock
       s.resetLock = resetGate
-      // A torn-down session is idle-warmed no longer; drop it so stale
-      // entries can't inflate the cap or get evicted later.
-      this.untrackWarmedIdle(sessionID)
+      this.idleSessions.delete(s)
       try {
         if (prevReset) {
           try {
@@ -1183,7 +1194,6 @@ export class SessionBridgeManager {
         s.pendingCompactionReset = undefined
         s.lastCompactionFingerprint = undefined
         s.pendingSteerInboxIds?.clear()
-        this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1220,7 +1230,7 @@ export class SessionBridgeManager {
       })
       const prevReset = s.resetLock
       s.resetLock = resetGate
-      this.untrackWarmedIdle(sessionID)
+      this.idleSessions.delete(s)
       try {
         if (prevReset) {
           try {
@@ -1282,11 +1292,11 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.pendingCompactionReset = undefined
         s.lastCompactionFingerprint = undefined
-        this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset!()
+        this.trackIdle(s)
       }
     }
     this.notifyChanged(sessionID)
@@ -1458,9 +1468,7 @@ export class SessionBridgeManager {
     try {
       ctrl?.close()
     } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
+    this.releaseTurn(s, turn)
     this.notifyChanged(s.sessionID)
   }
 
@@ -1512,7 +1520,7 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
-    s.activeTurn = undefined
+    this.releaseTurn(s, turn)
     this.notifyChanged(sessionID)
   }
 
@@ -1580,9 +1588,7 @@ export class SessionBridgeManager {
     try {
       ctrl?.close()
     } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
+    this.releaseTurn(s, turn)
   }
 
   private finishTurnWithError(
@@ -1618,9 +1624,7 @@ export class SessionBridgeManager {
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
     this.finishControllerWithError(turn, error)
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
+    this.releaseTurn(s, turn)
   }
 
   private createImmediateErrorStream(
@@ -1678,7 +1682,7 @@ export class SessionBridgeManager {
         )
       }
     }
-    const disposeJobs: Promise<void>[] = []
+    const disposeJobs: Promise<void>[] = [...this.retirements]
     for (const s of snapshot) {
       if (s.proc) {
         const proc = s.proc
@@ -1713,7 +1717,7 @@ export class SessionBridgeManager {
     )
     this.activeProcs.clear()
     this.sessions.clear()
-    this.warmedIdleSessions.length = 0
+    this.idleSessions.clear()
     try {
       await this.mcpRelay.stop()
     } catch {}
@@ -2036,8 +2040,11 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
+        // A replacement process has not applied the previous owner's settings.
+        s.lastModelId = undefined
+        s.lastModeApplied = undefined
         s.acpSessionId = resumedSessionId ?? String(res.sessionId)
-        if (!freshSession && deliveredPreambleId === undefined) {
+        if (!freshSession && deliveredPreambleId === undefined && s.pendingPreambleSessionId !== s.acpSessionId) {
           // Pre-upgrade resume: sessions stored before the preamble marker
           // existed have an id but no marker, and already own history — treat
           // the preamble as delivered instead of injecting it mid-conversation.
@@ -2137,7 +2144,6 @@ export class SessionBridgeManager {
     disposedByBridge = false,
   ): void {
     this.activeProcs.delete(proc)
-    this.untrackWarmedIdle(s.sessionID)
     if (
       disposedByBridge ||
       this.disposed ||
@@ -2146,6 +2152,7 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    this.idleSessions.delete(s)
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
@@ -2892,9 +2899,7 @@ export class SessionBridgeManager {
     try {
       ctrl?.close()
     } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
+    this.releaseTurn(s, turn)
     this.notifyChanged(s.sessionID)
   }
 
@@ -3283,6 +3288,16 @@ export class SessionBridgeManager {
         }
         const s = bridge.getOrCreateSession(sessionID)
 
+        // Concurrent callers must observe the previous turn before choosing to
+        // continue or interrupt it. Sharing the process start alone is not enough.
+        while (s.primaryStart) await s.primaryStart
+        options.abortSignal?.throwIfAborted()
+        if (bridge.disposed || bridge.sessions.get(sessionID) !== s) throw new PluginDisposedError()
+        let releaseStart!: () => void
+        s.primaryStart = new Promise<void>((resolve) => { releaseStart = resolve })
+        bridge.idleSessions.delete(s)
+        s.foregroundCount = (s.foregroundCount ?? 0) + 1
+        try {
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
@@ -3327,7 +3342,7 @@ export class SessionBridgeManager {
               if (existingTurn.promptSettled) {
                 if (existingTurn.promptError) {
                   bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
-                  s.activeTurn = undefined
+                  bridge.releaseTurn(s, existingTurn)
                 } else {
                   bridge.finalizeTurnStop(s, existingTurn)
                 }
@@ -3380,16 +3395,6 @@ export class SessionBridgeManager {
           }
         }
 
-        // A real turn is starting on this session: it is no longer an idle
-        // warmed session, so drop it from the LRU pool (eviction only bounds
-        // sessions that never ran a turn).
-        bridge.untrackWarmedIdle(sessionID)
-
-        // Foreground reservation: protects `s.proc` from idle-LRU eviction
-        // while ensureAcpSession / setModel await. Released once s.activeTurn
-        // is installed (which then protects the session) or on early exit.
-        s.foregroundCount = (s.foregroundCount ?? 0) + 1
-        try {
           // A quota-cancelled prompt resolves asynchronously server-side; don't
         // fire a new prompt on the same live proc until the previous one has
         // settled. `s.settlingPrompt` stays installed as the shared recovery
@@ -3422,24 +3427,7 @@ export class SessionBridgeManager {
               s.startGeneration === settlingGeneration &&
               s.settlingPrompt === settling
             ) {
-              bridge.intentionallyDisposed.add(settlingProc)
-              bridge.activeProcs.delete(settlingProc)
-              s.proc = undefined
-              s.acpSessionId = undefined
-              // Drop cached model/mode targets so the replacement proc below
-              // is (re)configured instead of inheriting the wedged state.
-              s.lastModelId = undefined
-              s.lastModeApplied = undefined
-              s.lastError =
-                "Previous Antigravity prompt did not settle in time; started a fresh session."
-              // Await the removal so the replacement session below never
-              // resumes the wedged id, even if storage is slow.
-              await bridge.runStorageRemove(sessionID)
-              try {
-                await settlingProc.dispose()
-              } catch {}
-              // Replaced (including storage cleanup): release the barrier.
-              if (s.settlingPrompt === settling) s.settlingPrompt = undefined
+              await bridge.retireProcess(s, settlingProc, "wedged")
             }
           }
           // Settled path: the tracked prompt clears `s.settlingPrompt` itself
@@ -3699,7 +3687,7 @@ export class SessionBridgeManager {
           s.settlingPrompt = tracked
           pending
             .then((res) => {
-              if (turn.abortedOnApiError || turn.steered || bridge.disposed) return
+              if (turn.abortedOnApiError || turn.steered || bridge.disposed || bridge.intentionallyDisposed.has(proc)) return
               if (consumedPreambleSessionId !== undefined) {
                 // Fire-and-forget like before: settling has happened, and an
                 // await here would delay turn teardown by storage round-trips.
@@ -3731,7 +3719,7 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
-              if (turn.abortedOnApiError || turn.steered || bridge.disposed) return
+              if (turn.abortedOnApiError || turn.steered || bridge.disposed || bridge.intentionallyDisposed.has(proc)) return
               if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.
@@ -3811,14 +3799,17 @@ export class SessionBridgeManager {
 
               s.lastError = error.message
               bridge.finishControllerWithError(turn, error)
-              if (s.activeTurn === turn) s.activeTurn = undefined
+              bridge.releaseTurn(s, turn)
               bridge.notifyChanged(sessionID)
             })
         })
 
         return { stream }
         } finally {
+          s.primaryStart = undefined
+          releaseStart()
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+          bridge.trackIdle(s)
         }
       },
     }

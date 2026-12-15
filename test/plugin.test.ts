@@ -1889,6 +1889,206 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge.disposeAll()
   })
 
+  function primaryTurn(bridge: SessionBridgeManager, sessionID: string) {
+    return bridge.createLanguageModel("gemini-4-neon").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": sessionID },
+    })
+  }
+
+  test("completed primary sessions share the warm LRU and resume on a configured replacement", async () => {
+    const procs: any[] = []
+    const exits: any[] = []
+    const resumed: string[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onExit }) => {
+        const proc = makeIdleFakeProc()
+        proc.resumeSession = async ({ sessionId }: any) => {
+          resumed.push(sessionId)
+          return { sessionId }
+        }
+        exits.push(onExit)
+        procs.push(proc)
+        return proc
+      },
+    })
+    try {
+      for (let i = 0; i < 93; i++) {
+        const parts = await readAllParts((await primaryTurn(bridge, `worker-${i}`)).stream)
+        expect(parts.at(-1)?.type).toBe("finish")
+      }
+      expect(procs.filter(p => !p.disposed)).toHaveLength(2)
+      expect(procs[0].disposed).toBe(true)
+      const id = await (bridge as any).runStorageGet("worker-0")
+      expect(id).toBeTruthy()
+      await readAllParts((await primaryTurn(bridge, "worker-0")).stream)
+      expect(resumed).toEqual([id])
+      expect(procs.at(-1)._state.setModels).toEqual(procs[0]._state.setModels)
+      expect(procs[92].disposed).toBe(false)
+      exits[0](0, null, "")
+      for (const sid of ["warm-a", "warm-b"]) {
+        await bridge.warmSession(sid)
+        await waitFor(() => bridge.getState(sid).connected)
+      }
+      expect(bridge.getState("worker-0").connected).toBe(false)
+      expect(procs.filter(p => !p.disposed)).toHaveLength(2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("idle eviction protects active and settling prompts, then bounds cancellations and errors", async () => {
+    let settle!: () => void
+    const pending = new Promise<void>(resolve => { settle = resolve })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        const first = procs.length === 0
+        const proc = makeIdleFakeProc(async () => {
+          if (!first) throw new Error("test prompt failed")
+          await pending
+          return { stopReason: "cancelled" }
+        })
+        procs.push(proc)
+        return proc
+      },
+    })
+    try {
+      const active = await primaryTurn(bridge, "busy")
+      for (let i = 0; i < 6; i++) {
+        if (i === 3) {
+          await bridge.handleInterrupt("busy")
+          await readAllParts(active.stream)
+        }
+        const parts = await readAllParts((await primaryTurn(bridge, `failed-${i}`)).stream)
+        expect(parts.at(-1)?.type).toBe("error")
+        expect(procs[0].disposed).toBe(false)
+      }
+      expect(procs.filter(p => !p.disposed)).toHaveLength(3)
+      settle()
+      await waitFor(() => procs.filter(p => !p.disposed).length === 2)
+      expect(procs[0].disposed).toBe(false)
+    } finally {
+      settle()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("overlapping primary starts cannot overwrite a live turn before idle eviction", async () => {
+    const initializing = Promise.withResolvers<void>()
+    const first = Promise.withResolvers<void>()
+    const cancelled = Promise.withResolvers<void>()
+    let sent = 0
+    const proc = makeIdleFakeProc(async () => {
+      if (++sent === 1) await first.promise
+      return { stopReason: "end_turn" }
+    })
+    proc.initialize = () => initializing.promise
+    proc.cancel = async () => cancelled.resolve()
+    let created = false
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        if (created) return makeIdleFakeProc()
+        created = true
+        return proc
+      },
+    })
+    try {
+      const one = primaryTurn(bridge, "same")
+      const two = primaryTurn(bridge, "same")
+      await waitFor(() => created)
+      initializing.resolve()
+      const stream = (await one).stream
+      const event = await Promise.race([cancelled.promise.then(() => "cancel"), two.then(() => "overwrite")])
+      expect(event).toBe("cancel")
+      expect(sent).toBe(1)
+      first.resolve()
+      expect((await readAllParts(stream)).at(-1)?.type).toBe("error")
+      expect((await readAllParts((await two).stream)).at(-1)?.type).toBe("finish")
+      for (const sid of ["b", "c"]) await readAllParts((await primaryTurn(bridge, sid)).stream)
+      expect(proc.disposed).toBe(true)
+    } finally {
+      initializing.resolve()
+      first.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("an abandoned cancellation cannot pin a wedged process without a follow-up", async () => {
+    const proc = makeIdleFakeProc(() => new Promise(() => {}))
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => proc,
+    })
+    try {
+      const active = await primaryTurn(bridge, "abandoned")
+      await bridge.handleInterrupt("abandoned")
+      await readAllParts(active.stream)
+      expect(proc.disposed).toBe(false)
+      await waitFor(() => proc.disposed, 3500)
+      expect(bridge.getState("abandoned").connected).toBe(false)
+      expect(await (bridge as any).runStorageGet("abandoned")).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a first prompt that failed before eviction still gets its preamble on retry", async () => {
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      readPreamble: () => "first prompt only",
+      createProc: () => {
+        const proc = makeIdleFakeProc()
+        if (!procs.length) proc.prompt = async () => { throw new Error("failed before delivery") }
+        procs.push(proc)
+        return proc
+      },
+    })
+    try {
+      for (const sid of ["retry", "b", "c", "retry", "retry"]) {
+        await readAllParts((await primaryTurn(bridge, sid)).stream)
+      }
+      expect(procs[0].disposed).toBe(true)
+      expect(procs.at(-1)._state.prompts.map((blocks: any[]) => blocks[0].text))
+        .toEqual(["first prompt only", "hello"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("eviction preserves pool cooldown and shutdown joins ongoing disposal", async () => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        const proc = makeIdleFakeProc()
+        if (!procs.length) {
+          proc.dispose = async () => {
+            if (proc.isClosed) return
+            proc._state.closed = true
+            await gate
+            proc._state.disposed = true
+          }
+        }
+        procs.push(proc)
+        return proc
+      },
+    })
+    try {
+      for (const sid of ["a", "b", "c"]) await readAllParts((await primaryTurn(bridge, sid)).stream)
+      expect(procs[0].isClosed).toBe(true)
+      ;(bridge as any).tripCircuitBreaker("Individual quota reached", "gemini")
+      expect(bridge.getState("a").cooldownUntil).not.toBeNull()
+      const shutdown = bridge.disposeAll().then(() => expect(procs[0].disposed).toBe(true))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      release()
+      await shutdown
+    } finally {
+      release()
+      await bridge.disposeAll()
+    }
+  })
+
   test("finding 4: warm-installed fresh session triggers text handoff on first turn", async () => {
     const SESSION_ID = "ses-handoff-warm"
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-stale" })
