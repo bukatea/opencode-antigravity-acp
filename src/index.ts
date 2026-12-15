@@ -181,6 +181,26 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      // Never let OpenCode Core blindly auto-retry Antigravity ACP quota/cooldown
+      // errors against Google. Downstream fallback plugins (like exaskill.model-fallback)
+      // register after provider hooks, so they still see the quota error, switch to
+      // another provider, and override `decision` to retry immediately on the fallback.
+      yield* ctx.session.hook(
+        "retry",
+        (input: any) =>
+          Effect.sync(() => {
+            const msg = typeof input?.error?.message === "string" ? input.error.message : ""
+            if (
+              input?.error?.type === "provider.quota" ||
+              input?.error?.type === "provider.rate-limit" ||
+              /Antigravity ACP quota/i.test(msg)
+            ) {
+              input.decision = { retry: false }
+            }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }

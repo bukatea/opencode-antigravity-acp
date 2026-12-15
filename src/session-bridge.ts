@@ -293,6 +293,37 @@ function isGlobalBreakerError(message: string): boolean {
   return /\(code 403\)|PERMISSION_DENIED/i.test(message)
 }
 
+/**
+ * Typed model-pool quota / cooldown error emitted on stream failure so
+ * OpenCode's `session.retry` hook (and downstream fallback plugins such as
+ * `exaskill.model-fallback`) can switch to another provider instead of treating
+ * a quota halt as a successful `stop` turn. Paired with a provider-scoped
+ * `session.retry` hook returning `{ retry: false }` so standalone OpenCode
+ * never auto-retries against Google.
+ */
+export class AntigravityQuotaError extends Error {
+  readonly statusCode = 429
+  readonly isRetryable = false
+  readonly retryAfterMs: number
+  readonly bucket: QuotaBucket
+  readonly code: "quota_cooldown" | "circuit_open"
+
+  constructor(
+    message: string,
+    opts: {
+      readonly bucket: QuotaBucket
+      readonly retryAfterMs: number
+      readonly code: "quota_cooldown" | "circuit_open"
+    },
+  ) {
+    super(message)
+    this.name = "AntigravityQuotaError"
+    this.bucket = opts.bucket
+    this.retryAfterMs = opts.retryAfterMs
+    this.code = opts.code
+  }
+}
+
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
 let sharedCatalogUpdatedAt = 0
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
@@ -766,12 +797,15 @@ export class SessionBridgeManager {
   }
 
   /** Effective cooldown for a model: the global breaker wins, else its quota pool. */
-  private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
+  private cooldownForModel(
+    modelID: string,
+  ): { until: number; reason: string; bucket: CooldownBucket } | undefined {
     const now = Date.now()
     const g = this.cooldownsByBucket.get("global")
-    if (g && g.until > now) return g
-    const b = this.cooldownsByBucket.get(quotaBucketForModel(modelID))
-    if (b && b.until > now) return b
+    if (g && g.until > now) return { ...g, bucket: "global" }
+    const bucket = quotaBucketForModel(modelID)
+    const b = this.cooldownsByBucket.get(bucket)
+    if (b && b.until > now) return { ...b, bucket }
     return undefined
   }
 
@@ -1451,6 +1485,69 @@ export class SessionBridgeManager {
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
     }
+  }
+
+  private finishTurnWithError(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    error: Error,
+  ): void {
+    if (turn.flushTimer) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+    for (const call of turn.pendingMcpCalls.values()) {
+      if (!call.resolved) {
+        call.resolved = true
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+        call.resolve({
+          content: [{ type: "text", text: error.message }],
+          isError: true,
+        })
+      } else {
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+      }
+    }
+    turn.pendingMcpCalls.clear()
+    turn.dispatchedCallIds.clear()
+
+    this.closeOpenBlocks(turn)
+    this.finishUnconfirmedNativeTools(turn)
+    this.finishControllerWithError(turn, error)
+    if (s.activeTurn === turn) {
+      s.activeTurn = undefined
+    }
+  }
+
+  private createImmediateErrorStream(
+    error: Error,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        controller.enqueue({ type: "error", error })
+        controller.close()
+      },
+    })
+  }
+
+  private makePoolCooldownError(cooldown: {
+    until: number
+    reason: string
+    bucket: QuotaBucket
+  }): AntigravityQuotaError {
+    const remainingMs = Math.max(1000, cooldown.until - Date.now())
+    const secs = Math.ceil(remainingMs / 1000)
+    return new AntigravityQuotaError(
+      `Antigravity ACP quota cooldown active (${secs}s remaining; ${cooldown.bucket} pool): ${cooldown.reason}`,
+      { bucket: cooldown.bucket, retryAfterMs: remainingMs, code: "circuit_open" },
+    )
   }
 
   async disposeAll(): Promise<void> {
@@ -2474,11 +2571,13 @@ export class SessionBridgeManager {
             s.proc.notifyCancel(s.acpSessionId)
           }
 
-          this.finishTurnCleanStop(
+          this.finishTurnWithError(
             s,
             turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
-            "quota_cooldown",
+            new AntigravityQuotaError(
+              `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${text.trim()}`,
+              { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
+            ),
           )
         }
         this.notifyChanged(s.sessionID)
@@ -2727,6 +2826,17 @@ export class SessionBridgeManager {
     await this.loadPersistedCooldown()
     const activeCooldown = this.cooldownForModel(modelID)
     if (activeCooldown) {
+      if (activeCooldown.bucket !== "global") {
+        return {
+          stream: this.createImmediateErrorStream(
+            this.makePoolCooldownError({
+              until: activeCooldown.until,
+              reason: activeCooldown.reason,
+              bucket: activeCooldown.bucket,
+            }),
+          ),
+        }
+      }
       const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
       return {
         stream: this.createImmediateTextStream(
@@ -2924,23 +3034,32 @@ export class SessionBridgeManager {
             const error = err instanceof Error ? err : new Error(String(err))
             if (API_ERROR_ABORT_PATTERN.test(error.message) || isStructuredQuotaError(err)) {
               const bucket = isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID)
-              this.tripCircuitBreaker(error.message, bucket)
+              const rec = this.tripCircuitBreaker(error.message, bucket)
               closeBlocks()
-              const tid = `t_${++partSeq}`
-              safeEnqueue({ type: "text-start", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
-              safeEnqueue({
-                type: "text-delta",
-                id: tid,
-                delta: `Antigravity ACP halted on upstream API error:\n${error.message}`,
-              })
-              safeEnqueue({ type: "text-end", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
-              safeEnqueue({
-                type: "finish",
-                finishReason: { unified: "stop", raw: bucket === "global" ? "api_error_halted" : "quota_cooldown" },
-                usage: buildUsage(),
-                providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
-              })
-              safeClose()
+              if (bucket !== "global") {
+                safeError(
+                  new AntigravityQuotaError(
+                    `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${error.message}`,
+                    { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
+                  ),
+                )
+              } else {
+                const tid = `t_${++partSeq}`
+                safeEnqueue({ type: "text-start", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
+                safeEnqueue({
+                  type: "text-delta",
+                  id: tid,
+                  delta: `Antigravity ACP halted on upstream API error:\n${error.message}`,
+                })
+                safeEnqueue({ type: "text-end", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
+                safeEnqueue({
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "api_error_halted" },
+                  usage: buildUsage(),
+                  providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
+                })
+                safeClose()
+              }
             } else {
               safeError(error)
             }
@@ -3113,6 +3232,17 @@ export class SessionBridgeManager {
         // with zero lockout.
         const activeCooldown = bridge.cooldownForModel(modelID)
         if (activeCooldown) {
+          if (activeCooldown.bucket !== "global") {
+            return {
+              stream: bridge.createImmediateErrorStream(
+                bridge.makePoolCooldownError({
+                  until: activeCooldown.until,
+                  reason: activeCooldown.reason,
+                  bucket: activeCooldown.bucket,
+                }),
+              ),
+            }
+          }
           const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
           return {
             stream: bridge.createImmediateTextStream(
@@ -3195,6 +3325,17 @@ export class SessionBridgeManager {
         {
           const postSettleCooldown = bridge.cooldownForModel(modelID)
           if (postSettleCooldown) {
+            if (postSettleCooldown.bucket !== "global") {
+              return {
+                stream: bridge.createImmediateErrorStream(
+                  bridge.makePoolCooldownError({
+                    until: postSettleCooldown.until,
+                    reason: postSettleCooldown.reason,
+                    bucket: postSettleCooldown.bucket,
+                  }),
+                ),
+              }
+            }
             const secs = Math.ceil((postSettleCooldown.until - Date.now()) / 1000)
             return {
               stream: bridge.createImmediateTextStream(
@@ -3439,19 +3580,19 @@ export class SessionBridgeManager {
                   // Model-pool quota: trip only this turn's bucket; keep the
                   // live proc, session id, and storage so a healthy pool
                   // resumes the same session seamlessly.
-                  const rec = bridge.tripCircuitBreaker(
-                    error.message,
-                    quotaBucketForModel(s.lastModelId ?? modelID),
-                  )
+                  const bucket = quotaBucketForModel(s.lastModelId ?? modelID)
+                  const rec = bridge.tripCircuitBreaker(error.message, bucket)
                   s.lastError = rec.reason
                   if (!proc.isClosed) {
                     proc.notifyCancel(acpSessionId)
                   }
-                  bridge.finishTurnCleanStop(
+                  bridge.finishTurnWithError(
                     s,
                     turn,
-                    `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${error.message}`,
-                    "quota_cooldown",
+                    new AntigravityQuotaError(
+                      `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${error.message}`,
+                      { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
+                    ),
                   )
                 }
                 bridge.notifyChanged(sessionID)

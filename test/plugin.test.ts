@@ -1519,10 +1519,11 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const parts1 = await readAllParts(res1.stream)
-    expect(parts1.some((p) => p.type === "error")).toBe(false)
-    expect(parts1.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-    const text1 = parts1.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-    expect(text1).toContain("quota")
+    const err1 = parts1.find((p) => p.type === "error") as any
+    expect(err1).toBeDefined()
+    expect(err1.error?.name).toBe("AntigravityQuotaError")
+    expect(err1.error?.code).toBe("quota_cooldown")
+    expect(err1.error?.message).toContain("Antigravity ACP quota limit reached")
     expect(factoryCalls.length).toBe(1)
 
     // Proc, session id, and storage all survive a pool-quota halt.
@@ -1541,7 +1542,11 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
-    expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    const blockedErr = blockedParts.find((p) => p.type === "error") as any
+    expect(blockedErr).toBeDefined()
+    expect(blockedErr.error?.name).toBe("AntigravityQuotaError")
+    expect(blockedErr.error?.code).toBe("circuit_open")
+    expect(blockedErr.error?.message).toContain("Antigravity ACP quota cooldown active")
     expect(factoryCalls.length).toBe(1)
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore)
     // Session-bucket cooldown is exposed for the GUI banner.
@@ -2120,7 +2125,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
 
   test("finding 7: local status streams carry localStatus marker and never suppress handoff", async () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
-    ;(bridge as any).tripCircuitBreaker("RESOURCE_EXHAUSTED (code 429)", "gemini")
+    ;(bridge as any).tripCircuitBreaker("PERMISSION_DENIED (code 403)", "global")
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
@@ -2566,7 +2571,9 @@ describe("CodeRabbit final 8 findings", () => {
     releaseSettling()
     const r2 = await p2
     const parts2 = await readAllParts(r2.stream)
-    expect(parts2.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    const err2 = parts2.find((p) => p.type === "error") as any
+    expect(err2?.error?.name).toBe("AntigravityQuotaError")
+    expect(err2?.error?.code).toBe("circuit_open")
     expect(promptCalls).toHaveLength(0)
 
     // Unrelated pool proceeds on the same live session.
@@ -2735,6 +2742,7 @@ describe("Token/context window usage reporting", () => {
           closeSession: async () => {},
           notifyCancel: () => {},
           cancel: async () => {},
+          killImmediate: () => {},
           prompt: promptImpl(onUpdate),
           dispose: async () => {},
         } as any
@@ -2866,10 +2874,10 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("d) finishTurnCleanStop preserves lastContextUsed after global halt", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
-      throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")
+      throw new Error("API error (attempt 1): PERMISSION_DENIED (code 403): access denied")
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
@@ -2878,7 +2886,7 @@ describe("Token/context window usage reporting", () => {
     } as any)
     const parts = await readAllParts(res.stream)
     const finish = parts.find((p) => p.type === "finish")
-    expect(finish?.finishReason?.raw).toBe("quota_cooldown")
+    expect(finish?.finishReason?.raw).toBe("api_error_halted")
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })
@@ -3792,7 +3800,9 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       headers: { "x-opencode-session-id": "ses-banner-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("quota_cooldown")
+    const bannerErr = parts.find((p) => p.type === "error") as any
+    expect(bannerErr?.error?.name).toBe("AntigravityQuotaError")
+    expect(bannerErr?.error?.code).toBe("quota_cooldown")
     expect(bridge.getState("ses-banner-1").cooldownUntil).toBeGreaterThan(Date.now())
     await bridge.disposeAll()
   })
@@ -4052,5 +4062,70 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     const primaryText = primaryParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
     expect(primaryText).toBe("primary-still-running")
     await bridge.disposeAll()
+  })
+
+  test("doGenerate rejects with AntigravityQuotaError on active pool cooldown (probe-compatible)", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    ;(bridge as any).tripCircuitBreaker("Individual quota reached", "gemini")
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    let caught: any
+    try {
+      await lm.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Reply with the single word: ok" }] }],
+        headers: { "x-opencode-session-id": "ses-probe-1", "x-opencode-request-kind": "generate" },
+      } as any)
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeDefined()
+    expect(caught.name).toBe("AntigravityQuotaError")
+    expect(caught.statusCode).toBe(429)
+    expect(caught.code).toBe("circuit_open")
+    expect(caught.retryAfterMs).toBeGreaterThan(0)
+    await bridge.disposeAll()
+  })
+
+  test("plugin retry hook vetoes standalone OpenCode retries on Antigravity quota errors", async () => {
+    const retryHooks: Array<(input: any) => any> = []
+    const ctx = {
+      ...makeMockCtx(),
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    } as any
+    ctx.session = {
+      ...(ctx.session ?? {}),
+      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      update: () => Effect.void,
+      hook: (name: string, cb: any, filter?: any) => {
+        if (name === "retry" && filter?.providerID === "antigravity-acp") retryHooks.push(cb)
+        return Effect.void
+      },
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* plugin.effect(ctx)
+          expect(retryHooks.length).toBe(1)
+
+          const quotaEvent: any = {
+            model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+            error: { type: "provider.unknown", message: "Antigravity ACP quota limit reached (gemini pool; cooldown 60s)" },
+            decision: { retry: true, delay: 1000 },
+          }
+          yield* retryHooks[0](quotaEvent)
+          expect(quotaEvent.decision).toEqual({ retry: false })
+
+          const otherEvent: any = {
+            model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+            error: { type: "provider.unknown", message: "transient socket hiccup" },
+            decision: { retry: true, delay: 1000 },
+          }
+          yield* retryHooks[0](otherEvent)
+          expect(otherEvent.decision).toEqual({ retry: true, delay: 1000 })
+        }),
+      ),
+    )
   })
 })
