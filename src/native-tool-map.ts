@@ -171,5 +171,14 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
     input.description = input.command.length > 120 ? `${input.command.slice(0, 117)}...` : input.command
   }
 
+  if (
+    (mapping.toolName === "read" || mapping.toolName === "write" || mapping.toolName === "edit") &&
+    typeof input.filePath === "string" &&
+    input.path === undefined
+  ) {
+    // OpenCode v2.5+ Edit/Write/Read TUI cards read `input.path` (without it, Edit shows "# Preparing edit…").
+    input.path = input.filePath
+  }
+
   return { toolName: mapping.toolName, input }
 }

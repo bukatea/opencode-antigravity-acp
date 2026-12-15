@@ -25,7 +25,7 @@ test("real captured read_file maps to read", () => {
   const raw = { Path: "/tmp/x/hello.txt" }
   expect(mapNativeTool("read_file", "read", raw)).toEqual({
     toolName: "read",
-    input: { filePath: "/tmp/x/hello.txt" },
+    input: { filePath: "/tmp/x/hello.txt", path: "/tmp/x/hello.txt" },
   })
 })
 
@@ -33,7 +33,7 @@ test("real captured edit_file maps to edit", () => {
   const raw = { Path: "/tmp/x/hello.txt", Target: "foo", Replacement: "bar" }
   expect(mapNativeTool("edit_file", "edit", raw)).toEqual({
     toolName: "edit",
-    input: { filePath: "/tmp/x/hello.txt", oldString: "foo", newString: "bar" },
+    input: { filePath: "/tmp/x/hello.txt", path: "/tmp/x/hello.txt", oldString: "foo", newString: "bar" },
   })
 })
 

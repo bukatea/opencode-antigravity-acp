@@ -2725,6 +2725,7 @@ export class SessionBridgeManager {
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
+      if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
       if (turn.openTextId) {
         const tid = turn.openTextId
@@ -2809,6 +2810,7 @@ export class SessionBridgeManager {
         return
       }
 
+      if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
       if (turn.openReasoningId) {
         const rid = turn.openReasoningId
@@ -2935,6 +2937,45 @@ export class SessionBridgeManager {
       isError: false,
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
+  }
+
+  /**
+   * When `agy acp` backgrounds a `run_command` (WaitMsBeforeAsync) or launches a
+   * background subagent, it leaves the ACP `tool_call` without a terminal status
+   * while immediately resuming LLM generation (`agent_thought_chunk` /
+   * `agent_message_chunk`). Settle any remaining `activeNativeTools` so they
+   * don't spin forever in the UI or permanently deadlock mid-turn steering.
+   * Returns `true` if a pending steer yielded the turn immediately.
+   */
+  private settleBackgroundedNativeTools(s: BridgeSession, turn: ActiveTurn): boolean {
+    if (turn.activeNativeTools.size === 0) return false
+    for (const [toolCallId, toolName] of turn.activeNativeTools) {
+      turn.relayedUpdateIds.add(toolCallId)
+      this.emitPart(turn, {
+        type: "tool-result",
+        toolCallId,
+        toolName,
+        result: { status: "backgrounded", message: "Running in background (Antigravity task)" } as any,
+        isError: false,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    turn.activeNativeTools.clear()
+    if (
+      turn.steerPending &&
+      !turn.interrupted &&
+      !turn.steered &&
+      !turn.abortedOnApiError &&
+      !turn.promptSettled &&
+      turn.dispatchedCallIds.size === 0
+    ) {
+      this.yieldTurnForSteer(s, turn)
+      return true
+    }
+    if (turn.pendingMcpCalls.size > 0) {
+      this.tryFlushToolCalls(s, turn)
+    }
+    return false
   }
 
   private finishUnconfirmedNativeTools(turn: ActiveTurn): void {

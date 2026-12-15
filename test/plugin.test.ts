@@ -287,7 +287,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
     const calls = parts.filter((p) => p.type === "tool-call")
     expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input), p.providerExecuted])).toEqual([
-      ["read", "read", { filePath: "/repo/a" }, true],
+      ["read", "read", { filePath: "/repo/a", path: "/repo/a" }, true],
       ["run", "bash", { description: "Print directory", command: "pwd" }, true],
     ])
     expect(calls.every((p) => p.providerMetadata?.["antigravity-acp"]?.acp === true)).toBe(true)
@@ -5445,6 +5445,79 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     expect(notifyCancelCalls).toBe(0)
     expect((bridge as any).getOrCreateSession(sid).awaitingSteerTurn).toBeUndefined()
     expect((bridge as any).getOrCreateSession(sid).lastDeliveredUserTail).toBeUndefined()
+    await bridge.disposeAll()
+  })
+
+  test("backgrounded run_command settles when model resumes thinking/text so steering is never deadlocked", async () => {
+    let onUpdate: any
+    let resolvePrompt1: ((res: any) => void) | undefined
+    let cancels = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: (opts: any) => {
+        onUpdate = opts.onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-bg-tool" }),
+          resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+          setModel: async () => {},
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {
+            cancels++
+            resolvePrompt1?.({ stopReason: "cancelled" })
+          },
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            // agy starts a long backgrounded bash tool (no completed status emitted), then outputs text
+            onUpdate(sid, {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-bg-1",
+              name: "run_command",
+              kind: "execute",
+              rawInput: { CommandLine: "python3 watch.py" },
+            })
+            onUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Waiting on background watcher..." },
+            })
+            // Late duplicate completed update must be ignored cleanly
+            onUpdate(sid, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-bg-1",
+              status: "completed",
+            })
+            return await new Promise((resolve) => {
+              resolvePrompt1 = resolve
+            })
+          },
+          dispose: async () => {},
+        } as any
+      },
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses-bg-tool"
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "launch watcher" }] }],
+      headers: { "x-opencode-session-id": sid },
+    } as any)
+    await waitFor(() => (bridge as any).getOrCreateSession(sid).activeTurn?.activeNativeTools.size === 0)
+    // Steer arriving while waiting on the background task must yield IMMEDIATELY (not deadlock!)
+    bridge.recordPromptHook(sid, "msg-steer-bg", "steer")
+    const parts = await readAllParts(res1.stream)
+    expect(cancels).toBe(1)
+    const toolResults = parts.filter((p) => p.type === "tool-result" && p.toolCallId === "tc-bg-1")
+    expect(toolResults.length).toBe(1)
+    expect(toolResults[0].result).toEqual({
+      status: "backgrounded",
+      message: "Running in background (Antigravity task)",
+    })
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
     await bridge.disposeAll()
   })
 })
