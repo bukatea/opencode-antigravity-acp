@@ -36,7 +36,9 @@ import {
   extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
+  inspectTrailingUserRun,
   isSyntheticRestartAfterError,
+  type TrailingUserRunInfo,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
@@ -132,6 +134,7 @@ interface PendingMcpCall {
 }
 
 interface ActiveTurn {
+  readonly startedAt: number
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
@@ -147,6 +150,8 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  /** Set once handleInterrupt tears down this turn so late cancelled prompt settlements are ignored. */
+  interrupted?: boolean
   /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
   originPromptId?: string
   /** Set when a mid-turn steer inbox item arrived while native tools were running. */
@@ -157,6 +162,14 @@ interface ActiveTurn {
   readonly steerInboxIds?: Set<string>
   /** Short settle timer for steers carried over from a yield/startup transition. */
   steerCheckTimer?: ReturnType<typeof setTimeout>
+  /** True once `agy acp` has emitted at least one content/tool update for this turn. */
+  receivedAcpUpdate?: boolean
+  /** ACP session ID whose fresh plain-text handoff must be re-armed if cancelled before output. */
+  freshHandoffSessionId?: string
+  /** ACP session ID whose preamble must be re-armed if cancelled before output. */
+  preambleSessionId?: string
+  /** Trailing user-message run being delivered by this turn (committed on first ACP update/settle). */
+  pendingDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -225,6 +238,17 @@ interface BridgeSession {
    * carried into the next turn so back-to-back steers are never dropped.
    */
   pendingSteerInboxIds?: Set<string>
+  /**
+   * Set when `yieldTurnForSteer` closes a turn so steers arriving in the gap
+   * before OpenCode starts the follow-up turn are carried over, while genuinely
+   * idle sessions never treat their next trigger prompt as a mid-turn steer.
+   */
+  awaitingSteerTurn?: boolean
+  /**
+   * Last trailing user-message run confirmed delivered to `acpSessionId`, so an
+   * aborted/steered turn omitted by OpenCode is never re-sent on the next turn.
+   */
+  lastDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -965,8 +989,8 @@ export class SessionBridgeManager {
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
         dangerouslySkipPermissions: false,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
+        onUpdate: (updateSid, update) => {
+          if (holder.owner) this.handleAcpUpdate(holder.owner, update, updateSid)
         },
         onPermissionRequest: (params) =>
           holder.owner
@@ -1059,6 +1083,7 @@ export class SessionBridgeManager {
     if (reason === "wedged") {
       s.acpSessionId = undefined
       s.settlingPrompt = undefined
+      s.awaitingSteerTurn = undefined
       s.lastError = "Previous Antigravity prompt did not settle in time; a fresh session is required."
     }
     // A return to this thread must wait for the old owner to release it.
@@ -1194,6 +1219,8 @@ export class SessionBridgeManager {
         s.pendingCompactionReset = undefined
         s.lastCompactionFingerprint = undefined
         s.pendingSteerInboxIds?.clear()
+        s.awaitingSteerTurn = undefined
+        s.lastDeliveredUserTail = undefined
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1292,6 +1319,8 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.pendingCompactionReset = undefined
         s.lastCompactionFingerprint = undefined
+        s.awaitingSteerTurn = undefined
+        s.lastDeliveredUserTail = undefined
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1339,6 +1368,7 @@ export class SessionBridgeManager {
     const busy =
       Boolean(s?.activeTurn) ||
       (s?.foregroundCount ?? 0) > 0 ||
+      Boolean(s?.awaitingSteerTurn) ||
       Boolean(s?.pendingSteerInboxIds && s.pendingSteerInboxIds.size > 0)
     if (busy) {
       if (delivery === "steer") {
@@ -1369,11 +1399,20 @@ export class SessionBridgeManager {
     }
   }
 
+  clearAwaitingSteer(sessionID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (!s || s.activeTurn) return
+    s.awaitingSteerTurn = undefined
+  }
+
   handleInboxCancelled(sessionID: string, inboxID: string): void {
     const s = this.sessions.get(sessionID)
     if (!s) return
     this.rememberSettledInbox(s, inboxID)
     s.pendingSteerInboxIds?.delete(inboxID)
+    if (!s.activeTurn && (!s.pendingSteerInboxIds || s.pendingSteerInboxIds.size === 0)) {
+      s.awaitingSteerTurn = undefined
+    }
     const turn = s.activeTurn
     if (turn?.steerInboxIds) {
       turn.steerInboxIds.delete(inboxID)
@@ -1398,10 +1437,16 @@ export class SessionBridgeManager {
     if (!s) return
     const turn = s.activeTurn
     if (inboxID && (inboxID === turn?.originPromptId || s.deliveredInboxIds?.has(inboxID))) return
+    // When genuinely idle (no active turn, not in doStream setup, and not waiting
+    // for OpenCode to start the promoted steer turn), an enqueued steer is the
+    // trigger for the upcoming turn rather than a mid-turn interruption.
+    const inFlight =
+      Boolean(turn) || (s.foregroundCount ?? 0) > 0 || Boolean(s.awaitingSteerTurn)
+    if (!inFlight) return
     if (inboxID) {
       this.rememberPendingSteer(s, inboxID)
     }
-    if (!turn || turn.abortedOnApiError || turn.steered || turn.promptSettled) return
+    if (!turn || turn.interrupted || turn.abortedOnApiError || turn.steered || turn.promptSettled) return
     if (inboxID && turn.steerInboxIds) {
       turn.steerInboxIds.add(inboxID)
     }
@@ -1412,11 +1457,23 @@ export class SessionBridgeManager {
     }
   }
 
+  private rearmUnstartedSessionState(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.receivedAcpUpdate) return
+    if (turn.freshHandoffSessionId && s.acpSessionId === turn.freshHandoffSessionId) {
+      s.pendingFreshHandoff = true
+    }
+    if (turn.preambleSessionId && s.acpSessionId === turn.preambleSessionId) {
+      s.pendingPreambleSessionId = turn.preambleSessionId
+    }
+  }
+
   private yieldTurnForSteer(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.steered || turn.abortedOnApiError || turn.promptSettled) return
+    if (turn.interrupted || turn.steered || turn.abortedOnApiError || turn.promptSettled) return
     turn.steered = true
     turn.steerPending = false
+    s.awaitingSteerTurn = true
     this.clearSteerCheckTimer(turn)
+    this.rearmUnstartedSessionState(s, turn)
     // Consume the single oldest steer that this yield is promoting so the next
     // turn does not spuriously re-yield on it if `session.inbox.delivered` lags,
     // while preserving any additional back-to-back steer IDs for the next turn.
@@ -1458,11 +1515,16 @@ export class SessionBridgeManager {
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
+    // An empty steered turn that produced zero output must not act as a
+    // completed ACP checkpoint hiding prior non-ACP history or unanswered prompts.
+    const finishMeta = turn.receivedAcpUpdate
+      ? { [ACP_PROVIDER_ID]: { acp: true } }
+      : { [ACP_PROVIDER_ID]: { localStatus: true } }
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: "steered" },
       usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      providerMetadata: finishMeta,
     })
     const ctrl = this.detachController(turn)
     try {
@@ -1476,15 +1538,28 @@ export class SessionBridgeManager {
     sessionID: string,
     reason = "Cancelled",
     preservePendingSteers = false,
+    guard?: { readonly expectedTurn?: ActiveTurn; readonly eventCreatedAt?: number },
   ): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s) return
+    const turn = s.activeTurn
+    if (guard?.expectedTurn && turn !== guard.expectedTurn) return
+    if (
+      guard?.eventCreatedAt !== undefined &&
+      guard.eventCreatedAt > 1e12 &&
+      turn &&
+      guard.eventCreatedAt < turn.startedAt
+    ) {
+      return
+    }
     if (!preservePendingSteers) {
       s.pendingSteerInboxIds?.clear()
+      s.awaitingSteerTurn = undefined
     }
-    if (!s.activeTurn) return
-    const turn = s.activeTurn
+    if (!turn || turn.interrupted) return
+    turn.interrupted = true
     this.clearSteerCheckTimer(turn)
+    this.rearmUnstartedSessionState(s, turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1519,6 +1594,7 @@ export class SessionBridgeManager {
         await s.proc.cancel(s.acpSessionId)
       } catch {}
     }
+    this.finishUnconfirmedNativeTools(turn)
     this.finishControllerWithError(turn, new Error(reason))
     this.releaseTurn(s, turn)
     this.notifyChanged(sessionID)
@@ -1948,7 +2024,7 @@ export class SessionBridgeManager {
         proc = this.createProcFn({
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+          onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
           onExit: (code, signal, tail) => {
@@ -2160,12 +2236,16 @@ export class SessionBridgeManager {
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined
     s.pendingFreshHandoff = undefined
+    s.awaitingSteerTurn = undefined
+    s.lastDeliveredUserTail = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
       if (turn.flushTimer) {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
       }
+      turn.interrupted = true
+      this.finishUnconfirmedNativeTools(turn)
       this.finishControllerWithError(
         turn,
         new Error(s.lastError),
@@ -2376,7 +2456,7 @@ export class SessionBridgeManager {
   ): Promise<McpCallToolResult> {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
-    if (!s || !turn || turn.promptSettled) {
+    if (!s || !turn || turn.promptSettled || turn.interrupted || turn.steered || turn.abortedOnApiError) {
       return {
         content: [{ type: "text", text: "No active Antigravity turn to execute OpenCode tool." }],
         isError: true,
@@ -2517,7 +2597,7 @@ export class SessionBridgeManager {
         if (abortSignal) {
           const onAbort = () => {
             if (turn.controller === stepController) {
-              void this.handleInterrupt(s.sessionID, "Aborted")
+              void this.handleInterrupt(s.sessionID, "Aborted", false, { expectedTurn: turn })
             }
           }
           if (abortSignal.aborted) {
@@ -2532,7 +2612,7 @@ export class SessionBridgeManager {
       },
       cancel: () => {
         if (turn.controller === stepController) {
-          void this.handleInterrupt(s.sessionID, "Stream cancelled")
+          void this.handleInterrupt(s.sessionID, "Stream cancelled", false, { expectedTurn: turn })
         }
       },
     })
@@ -2581,7 +2661,24 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
+  private markTurnReceivedAcpUpdate(s: BridgeSession, turn: ActiveTurn): void {
+    turn.receivedAcpUpdate = true
+    if (turn.pendingDeliveredUserTail && s.acpSessionId === turn.pendingDeliveredUserTail.acpSessionId) {
+      s.lastDeliveredUserTail = turn.pendingDeliveredUserTail
+    }
+  }
+
+  private handleAcpUpdate(
+    s: BridgeSession,
+    update: AcpSessionUpdate,
+    updateSessionId?: string,
+  ): void {
+    // Ignore stale updates from a closed/previous ACP session on a reused proc
+    // (e.g. after softResetForHandoff, compaction reset, or tool-list refresh),
+    // including while s.acpSessionId is undefined mid-reset/mid-handoff.
+    if (updateSessionId && updateSessionId !== s.acpSessionId) {
+      return
+    }
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
@@ -2623,11 +2720,12 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError || turn.steered) return
+    if (!turn || turn.interrupted || turn.abortedOnApiError || turn.steered) return
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
+      this.markTurnReceivedAcpUpdate(s, turn)
       if (turn.openTextId) {
         const tid = turn.openTextId
         turn.openTextId = undefined
@@ -2711,6 +2809,7 @@ export class SessionBridgeManager {
         return
       }
 
+      this.markTurnReceivedAcpUpdate(s, turn)
       if (turn.openReasoningId) {
         const rid = turn.openReasoningId
         turn.openReasoningId = undefined
@@ -2751,11 +2850,12 @@ export class SessionBridgeManager {
           return
         }
         if (kind !== "tool_call") return
-        if (turn.steerPending && turn.dispatchedCallIds.size === 0) {
+        if (turn.steerPending && turn.activeNativeTools.size === 0 && turn.dispatchedCallIds.size === 0) {
           this.yieldTurnForSteer(s, turn)
           return
         }
 
+        this.markTurnReceivedAcpUpdate(s, turn)
         this.closeOpenBlocks(turn)
         const rawInput = update.rawInput ?? update.args ?? {}
         const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
@@ -3346,6 +3446,15 @@ export class SessionBridgeManager {
                 } else {
                   bridge.finalizeTurnStop(s, existingTurn)
                 }
+              } else if (
+                existingTurn.steerPending &&
+                !existingTurn.interrupted &&
+                !existingTurn.steered &&
+                !existingTurn.abortedOnApiError &&
+                existingTurn.activeNativeTools.size === 0 &&
+                existingTurn.dispatchedCallIds.size === 0
+              ) {
+                bridge.yieldTurnForSteer(s, existingTurn)
               } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
                 bridge.scheduleFlushToolCalls(s, existingTurn)
               }
@@ -3358,6 +3467,12 @@ export class SessionBridgeManager {
         } else if (existingTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         }
+
+        // Entering a new non-continuation turn fulfills any pending steer-turn
+        // handoff; clear it before early exits/errors so an idle session can
+        // never stay stuck with awaitingSteerTurn=true.
+        const turnEntryStartedAt = Date.now()
+        s.awaitingSteerTurn = undefined
 
         if (isSyntheticRestartAfterError(options.prompt)) {
           return {
@@ -3607,15 +3722,23 @@ export class SessionBridgeManager {
           await bridge.runCompactionFingerprintSet(sessionID, compactionFingerprint)
         }
         options.abortSignal?.throwIfAborted()
+        const trailingRun = inspectTrailingUserRun(options.prompt)
+        const alreadyDelivered =
+          s.lastDeliveredUserTail?.acpSessionId === acpSessionId
+            ? s.lastDeliveredUserTail.run
+            : undefined
         const handoffMaxChars = needsCompactionReset ? 32_000 : 16_000
         const promptBlocks =
           needsHandoff ||
           (needsCompactionReset && nonSystemTurnCount > 1) ||
           (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: handoffMaxChars })
-            : buildThinAcpPromptBlocks(options.prompt)
+            : buildThinAcpPromptBlocks(options.prompt, { alreadyDelivered })
 
+        const originPromptId = bridge.lastPromptHookBySession.get(sessionID)
+        bridge.lastPromptHookBySession.delete(sessionID)
         const turn: ActiveTurn = {
+          startedAt: turnEntryStartedAt,
           bufferedParts: [],
           partSeq: 0,
           activeNativeTools: new Map(),
@@ -3623,10 +3746,16 @@ export class SessionBridgeManager {
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
-          originPromptId: bridge.lastPromptHookBySession.get(sessionID),
+          originPromptId,
           steerInboxIds: new Set(),
+          freshHandoffSessionId: hadFreshStart ? acpSessionId : undefined,
+          pendingDeliveredUserTail:
+            trailingRun.fingerprints.length > 0
+              ? { acpSessionId, run: trailingRun }
+              : undefined,
         }
         s.lastContextUsed = undefined
+        s.awaitingSteerTurn = undefined
         s.activeTurn = turn
         // Carry over any steer inbox IDs that arrived while the previous turn was
         // yielding or while this turn was still setting up. Give OpenCode's async
@@ -3647,6 +3776,7 @@ export class SessionBridgeManager {
               if (
                 s.activeTurn === turn &&
                 turn.steerPending &&
+                !turn.interrupted &&
                 !turn.steered &&
                 !turn.abortedOnApiError &&
                 !turn.promptSettled &&
@@ -3668,6 +3798,7 @@ export class SessionBridgeManager {
           let consumedPreambleSessionId: string | undefined
           if (s.pendingPreambleSessionId === acpSessionId) {
             consumedPreambleSessionId = acpSessionId
+            turn.preambleSessionId = acpSessionId
             s.pendingPreambleSessionId = undefined
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
@@ -3687,11 +3818,23 @@ export class SessionBridgeManager {
           s.settlingPrompt = tracked
           pending
             .then((res) => {
-              if (turn.abortedOnApiError || turn.steered || bridge.disposed || bridge.intentionallyDisposed.has(proc)) return
-              if (consumedPreambleSessionId !== undefined) {
-                // Fire-and-forget like before: settling has happened, and an
-                // await here would delay turn teardown by storage round-trips.
-                void bridge.runPreambleDeliveredSet(s.sessionID, consumedPreambleSessionId)
+              if (
+                turn.interrupted ||
+                turn.abortedOnApiError ||
+                turn.steered ||
+                s.activeTurn !== turn ||
+                bridge.disposed ||
+                bridge.intentionallyDisposed.has(proc)
+              ) return
+              if (res?.stopReason !== "cancelled" || turn.receivedAcpUpdate) {
+                bridge.markTurnReceivedAcpUpdate(s, turn)
+                if (consumedPreambleSessionId !== undefined) {
+                  // Fire-and-forget like before: settling has happened, and an
+                  // await here would delay turn teardown by storage round-trips.
+                  void bridge.runPreambleDeliveredSet(s.sessionID, consumedPreambleSessionId)
+                }
+              } else {
+                bridge.rearmUnstartedSessionState(s, turn)
               }
               turn.promptSettled = true
               turn.promptResult = res
@@ -3719,7 +3862,15 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
-              if (turn.abortedOnApiError || turn.steered || bridge.disposed || bridge.intentionallyDisposed.has(proc)) return
+              if (
+                turn.interrupted ||
+                turn.abortedOnApiError ||
+                turn.steered ||
+                s.activeTurn !== turn ||
+                bridge.disposed ||
+                bridge.intentionallyDisposed.has(proc)
+              ) return
+              bridge.rearmUnstartedSessionState(s, turn)
               if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.

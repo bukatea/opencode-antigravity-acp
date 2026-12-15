@@ -67,6 +67,45 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 
     let changed = false
     const nextContent: any[] = []
+    // OpenCode strips providerMetadata/providerOptions on cross-provider
+    // conversions, so mapped ACP native tools (read/bash/edit/...) arrive as
+    // paired providerExecuted tool-call + tool-result parts inside the
+    // assistant message without providerMetadata. Collect their IDs so both
+    // sides of every inlined hosted pair are rewritten cleanly to plain text.
+    const hasOtherProviderMeta = (p: any): boolean => {
+      const metaKeys = [
+        ...Object.keys(p?.providerMetadata ?? {}),
+        ...Object.keys(p?.providerOptions ?? {}),
+      ]
+      return metaKeys.length > 0 && !metaKeys.includes(ACP_PROVIDER_ID)
+    }
+    const otherProviderIds = new Set<string>()
+    const hostedResultIds = new Set<string>()
+    if (msg.role === "assistant") {
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") continue
+        if (part.type === "tool-call" || part.type === "tool-result") {
+          const pid = part.id ?? part.toolCallId
+          if (typeof pid === "string" && pid.length > 0 && hasOtherProviderMeta(part)) {
+            otherProviderIds.add(pid)
+          }
+        }
+      }
+      for (const part of msg.content) {
+        if (
+          part &&
+          typeof part === "object" &&
+          part.type === "tool-result" &&
+          part.providerExecuted === true &&
+          !hasOtherProviderMeta(part)
+        ) {
+          const pid = part.id ?? part.toolCallId
+          if (typeof pid === "string" && pid.length > 0 && !otherProviderIds.has(pid)) {
+            hostedResultIds.add(pid)
+          }
+        }
+      }
+    }
     for (const part of msg.content) {
       if (!part || typeof part !== "object") {
         nextContent.push(part)
@@ -91,12 +130,24 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 
       if (msg.role === "assistant") {
         const toolName = String(part.name ?? part.toolName ?? "")
+        const partId = part.id ?? part.toolCallId
+        const otherProvider =
+          hasOtherProviderMeta(part) ||
+          (typeof partId === "string" && otherProviderIds.has(partId))
+        const isHostedMeta =
+          Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
+          part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
+          toolName.startsWith("acp_")
+        const isStrippedHostedPair =
+          !otherProvider &&
+          (part.type === "tool-result" ||
+            (part.type === "tool-call" &&
+              typeof partId === "string" &&
+              hostedResultIds.has(partId)))
         const isAcpHosted =
-          (part.type === "tool-call" || part.type === "tool-result") &&
           part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-            toolName.startsWith("acp_"))
+          (part.type === "tool-call" || part.type === "tool-result") &&
+          (isHostedMeta || isStrippedHostedPair)
 
         if (isAcpHosted) {
           changed = true
@@ -108,7 +159,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
           } else {
             nextContent.push({
               type: "text",
-              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result)}]`,
+              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output)}]`,
             })
           }
           continue
@@ -299,16 +350,27 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
   return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
 }
 
+function normalizeMediaType(mediaType: unknown): string {
+  if (typeof mediaType !== "string") return ""
+  return mediaType.split(";")[0].trim().toLowerCase()
+}
+
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
   if (data instanceof Uint8Array) {
     return Buffer.from(data).toString("base64")
   }
-  if (typeof data === "string") {
+  const raw =
+    typeof data === "string"
+      ? data
+      : data instanceof URL && data.protocol === "data:"
+        ? data.href
+        : undefined
+  if (raw !== undefined) {
     // data: URIs carry inline base64 after the marker. The wrapper regex alone
     // is not trusted: the captured payload must itself be valid non-empty
     // base64 (no whitespace, padded length, base64 alphabet only).
-    if (data.startsWith("data:")) {
-      const match = /^data:[^,]*;base64,(.*)$/s.exec(data)
+    if (raw.startsWith("data:")) {
+      const match = /^data:[^,]*;base64,(.*)$/s.exec(raw)
       if (!match) return undefined
       const payload = match[1]
       if (!payload || payload.length === 0) return undefined
@@ -321,7 +383,7 @@ function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
     // alphabet, padded length). Anything else — URLs, filesystem paths,
     // plain strings, refs — falls back to an "[Attached file]" placeholder
     // and is never sent as image bytes.
-    if (isInlineBase64(data)) return data
+    if (typeof data === "string" && isInlineBase64(raw)) return raw
     return undefined
   }
   return undefined
@@ -457,44 +519,165 @@ export function buildAcpPromptBlocks(
   return blocks
 }
 
+function isEmptyAssistantMessage(msg: LanguageModelV3Prompt[number]): boolean {
+  return msg.role === "assistant" && Array.isArray(msg.content) && msg.content.length === 0
+}
+
 /**
- * Thin-client prompt builder (ToS-compliant).
- * Sends ONLY the raw latest human prompt to `agy acp` with zero injected
- * OpenCode system prompt, zero `<workspace_tools_bridge>` preamble, and zero
- * OpenCode tool/skill serialization. Antigravity owns its own session history
- * via `session/new` / `session/resume` — never replay non-ACP turns.
+ * Splits `nonSystem` into prior history and the trailing batch of unanswered
+ * `role: "user"` messages since the last substantive assistant/tool turn.
+ * Local plugin status replies (`localStatus: true`) and empty assistant turns
+ * (e.g. a steered/cancelled turn that emitted zero output) are skipped so
+ * unanswered user prompts and attachments before them are never dropped.
  */
-export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
+function splitTrailingUserMessages(
+  nonSystem: readonly LanguageModelV3Prompt[number][],
+): {
+  priorMsgs: readonly LanguageModelV3Prompt[number][]
+  trailingUserMsgs: readonly Extract<LanguageModelV3Prompt[number], { role: "user" }>[]
+} {
+  let cursor = nonSystem.length
+  const collected: Extract<LanguageModelV3Prompt[number], { role: "user" }>[] = []
+  while (cursor > 0) {
+    const prev = nonSystem[cursor - 1]
+    if (prev.role === "user") {
+      collected.push(prev)
+      cursor--
+      continue
+    }
+    if (isLocalStatusMessage(prev) || isEmptyAssistantMessage(prev)) {
+      cursor--
+      continue
+    }
+    break
   }
-  // Latest human user message is the only turn trigger.
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
+  if (collected.length === 0) {
+    return { priorMsgs: nonSystem, trailingUserMsgs: [] }
   }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const blocks: AcpContentBlock[] = []
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
+  collected.reverse()
+  return {
+    priorMsgs: nonSystem.slice(0, cursor),
+    trailingUserMsgs: collected,
+  }
+}
+
+function appendUserMessagesBlocks(
+  blocks: AcpContentBlock[],
+  userMsgs: readonly Extract<LanguageModelV3Prompt[number], { role: "user" }>[],
+): void {
+  let emittedMessages = 0
+  for (const userMsg of userMsgs) {
+    const msgBlocks: AcpContentBlock[] = []
+    for (const part of userMsg.content) {
       if (part.type === "text") {
         if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
+          msgBlocks.push({ type: "text", text: part.text })
         }
       } else if (part.type === "file") {
         const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+        const mime = normalizeMediaType(part.mediaType)
+        if (mime.startsWith("image/") && b64) {
+          msgBlocks.push({ type: "image", data: b64, mimeType: mime })
         } else {
-          blocks.push({
+          msgBlocks.push({
             type: "text",
             text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
           })
         }
       }
     }
+    if (msgBlocks.length === 0) continue
+    if (emittedMessages > 0) {
+      blocks.push({ type: "text", text: "\n\n" })
+    }
+    blocks.push(...msgBlocks)
+    emittedMessages++
   }
+}
+
+export function fingerprintUserMessage(
+  msg: Extract<LanguageModelV3Prompt[number], { role: "user" }>,
+): string {
+  const hash = createHash("sha256")
+  for (const part of msg.content) {
+    if (part.type === "text") {
+      hash.update("T:").update(part.text).update("\0")
+    } else if (part.type === "file") {
+      const b64 = fileDataToBase64(part.data)
+      hash
+        .update("F:")
+        .update(normalizeMediaType(part.mediaType))
+        .update(":")
+        .update(part.filename ?? "")
+        .update(":")
+        .update(b64 ?? String(part.data ?? ""))
+        .update("\0")
+    } else {
+      hash.update("O:").update(stringifyCompact(part, 512)).update("\0")
+    }
+  }
+  return hash.digest("hex").slice(0, 24)
+}
+
+export interface TrailingUserRunInfo {
+  readonly priorCount: number
+  readonly fingerprints: readonly string[]
+}
+
+export function inspectTrailingUserRun(prompt: LanguageModelV3Prompt): TrailingUserRunInfo {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  const { priorMsgs, trailingUserMsgs } = splitTrailingUserMessages(nonSystem)
+  return {
+    priorCount: priorMsgs.length,
+    fingerprints: trailingUserMsgs.map(fingerprintUserMessage),
+  }
+}
+
+function dropDeliveredPrefix(
+  trailingUserMsgs: readonly Extract<LanguageModelV3Prompt[number], { role: "user" }>[],
+  priorCount: number,
+  alreadyDelivered?: TrailingUserRunInfo,
+): readonly Extract<LanguageModelV3Prompt[number], { role: "user" }>[] {
+  if (
+    !alreadyDelivered ||
+    alreadyDelivered.priorCount !== priorCount ||
+    alreadyDelivered.fingerprints.length === 0 ||
+    trailingUserMsgs.length <= alreadyDelivered.fingerprints.length
+  ) {
+    return trailingUserMsgs
+  }
+  for (let i = 0; i < alreadyDelivered.fingerprints.length; i++) {
+    if (fingerprintUserMessage(trailingUserMsgs[i]) !== alreadyDelivered.fingerprints[i]) {
+      return trailingUserMsgs
+    }
+  }
+  return trailingUserMsgs.slice(alreadyDelivered.fingerprints.length)
+}
+
+/**
+ * Thin-client prompt builder (ToS-compliant).
+ * Sends ONLY the raw trailing unanswered user prompt(s) since the last
+ * substantive assistant/tool turn to `agy acp` with zero injected OpenCode
+ * system prompt, zero `<workspace_tools_bridge>` preamble, and zero OpenCode
+ * tool/skill serialization. Antigravity owns its own session history via
+ * `session/new` / `session/resume` — never replay non-ACP turns.
+ */
+export function buildThinAcpPromptBlocks(
+  prompt: LanguageModelV3Prompt,
+  options?: { readonly alreadyDelivered?: TrailingUserRunInfo },
+): AcpContentBlock[] {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  if (nonSystem.length === 0) {
+    return [{ type: "text", text: "Continue." }]
+  }
+  const { priorMsgs, trailingUserMsgs } = splitTrailingUserMessages(nonSystem)
+  const freshUserMsgs = dropDeliveredPrefix(
+    trailingUserMsgs,
+    priorMsgs.length,
+    options?.alreadyDelivered,
+  )
+  const blocks: AcpContentBlock[] = []
+  appendUserMessagesBlocks(blocks, freshUserMsgs)
   if (blocks.length === 0) {
     blocks.push({ type: "text", text: "Continue." })
   }
@@ -556,7 +739,7 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
   let lastAcpIdx = -1
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i] as any
-    if (isLocalStatusMessage(msg)) continue
+    if (isLocalStatusMessage(msg) || isEmptyAssistantMessage(nonSystem[i])) continue
     if (hasAcpMarker(nonSystem[i])) {
       lastAcpIdx = i
       break
@@ -608,12 +791,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
+  const { priorMsgs, trailingUserMsgs } = splitTrailingUserMessages(nonSystem)
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -654,27 +832,12 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
-  }
+  const beforeUserCount = blocks.length
+  appendUserMessagesBlocks(blocks, trailingUserMsgs)
 
-  if (blocks.length === 0) {
+  // If the session ended on an assistant/tool step (e.g. mid-turn failover)
+  // with no trailing user message, still trigger continuation after the handoff.
+  if (blocks.length === beforeUserCount) {
     blocks.push({ type: "text", text: "Continue." })
   }
   return blocks

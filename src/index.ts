@@ -136,6 +136,7 @@ export default Plugin.define({
               input.tools = question ? { question } : {}
             }
           } else {
+            bridge.clearAwaitingSteer(input.sessionID)
             sanitizeForNonAcpModel(input.messages as any[])
           }
         }),
@@ -315,6 +316,10 @@ export default Plugin.define({
                   evt.type === "session.execution.interrupted"
                     ? "Interrupted by user"
                     : "Session execution failed",
+                  false,
+                  typeof evt?.created === "number" && evt.created > 1e12
+                    ? { eventCreatedAt: evt.created }
+                    : undefined,
                 )
               })
             }),
