@@ -396,6 +396,7 @@ export interface AcpProcessOptions {
   readonly binaryPath?: string
   readonly authMethod?: AcpAuthMethodId
   readonly homeDir?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
   readonly includeDefaultCustomizations?: boolean
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -469,7 +470,31 @@ const OAUTH_COLLIDING_ENV_KEYS = [
 ] as const
 
 /**
+ * Returns the explicit `--gemini-dir` path to pass to `agy acp` when an
+ * `agyHome` override is configured alongside a different isolated `HOME`
+ * (such as an Exac City private HOME). Using `--gemini-dir` keeps `agy`
+ * authenticated with the host user's `.gemini` credentials without clobbering
+ * the session's `HOME` or `XDG_*` paths.
+ */
+export function resolveAgyGeminiDir(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+  homeDirOverride?: string,
+): string | undefined {
+  const trimmedHome = homeDirOverride?.trim()
+  if (!trimmedHome) return undefined
+  const sourceHome = source.HOME?.trim()
+  if (!sourceHome || path.resolve(sourceHome) === path.resolve(trimmedHome)) {
+    return undefined
+  }
+  return path.join(trimmedHome, ".gemini")
+}
+
+/**
  * Builds the child-process env for spawning `agy acp`.
+ * When `homeDirOverride` is set and `source.HOME` is absent, sets `HOME` to
+ * `homeDirOverride`. When `source.HOME` already names a different isolated home
+ * (for example an Exac City private HOME), `HOME` and `XDG_*` are preserved
+ * untouched because `AcpProcess` passes `--gemini-dir <homeDirOverride>/.gemini`.
  * When the effective auth method is an OAuth browser flow (`oauth-personal`
  * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
  * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
@@ -478,25 +503,17 @@ const OAUTH_COLLIDING_ENV_KEYS = [
  * there); exact match everywhere else.
  */
 export function buildAgySpawnEnv(
-  source: NodeJS.ProcessEnv = process.env,
+  source: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
   optionOverride?: unknown,
   homeDirOverride?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source }
   const trimmedHome = homeDirOverride?.trim()
-  if (trimmedHome) {
+  if (trimmedHome && !source.HOME?.trim()) {
     env.HOME = trimmedHome
-    // Keep agy's own XDG/config paths aligned with the host user's HOME when
-    // OpenCode itself runs under an isolated private HOME (for example Exac city).
-    if (source.HOME && source.HOME !== trimmedHome) {
-      env.XDG_CONFIG_HOME = path.join(trimmedHome, ".config")
-      env.XDG_DATA_HOME = path.join(trimmedHome, ".local", "share")
-      env.XDG_STATE_HOME = path.join(trimmedHome, ".local", "state")
-      env.XDG_CACHE_HOME = path.join(trimmedHome, ".cache")
-    }
   }
-  const method = resolveAcpAuthMethod(source, optionOverride)
+  const method = resolveAcpAuthMethod(source as NodeJS.ProcessEnv, optionOverride)
   if (method === "oauth-personal" || method === "oauth-business") {
     if (platform === "win32") {
       const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k) => k.toLowerCase()))
@@ -525,13 +542,35 @@ export function buildAgySpawnOptions(
   options: AcpProcessOptions,
   platform: NodeJS.Platform = process.platform,
 ): SpawnOptions {
+  const source = options.env ?? process.env
   return {
     cwd: options.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: buildAgySpawnEnv(process.env, platform, options.authMethod, options.homeDir),
+    env: buildAgySpawnEnv(source, platform, options.authMethod, options.homeDir),
     detached: platform !== "win32",
     windowsHide: true,
   }
+}
+
+export function buildAgySpawnArgs(
+  options: AcpProcessOptions,
+  source: Readonly<Record<string, string | undefined>> = options.env ?? process.env,
+): string[] {
+  const args = ["acp", "--stdio", "--process-per-session"]
+  if (options.includeDefaultCustomizations === false) {
+    args.push("--include-default-customizations=false")
+  }
+  const geminiDir = resolveAgyGeminiDir(source, options.homeDir)
+  if (geminiDir) {
+    args.push("--gemini-dir", geminiDir)
+  }
+  if (options.dangerouslySkipPermissions) {
+    args.push("--dangerously-skip-permissions")
+  }
+  for (const dir of options.extraDirs ?? []) {
+    if (dir) args.push("--add-dir", dir)
+  }
+  return args
 }
 
 export class AcpProcess {
@@ -547,18 +586,8 @@ export class AcpProcess {
   private binary: string
 
   constructor(private readonly options: AcpProcessOptions) {
-    const args = ["acp", "--stdio", "--process-per-session"]
-    if (options.includeDefaultCustomizations === false) {
-      args.push("--include-default-customizations=false")
-    }
-    if (options.dangerouslySkipPermissions) {
-      args.push("--dangerously-skip-permissions")
-    }
-    for (const dir of options.extraDirs ?? []) {
-      if (dir) args.push("--add-dir", dir)
-    }
-
-    const binary = options.binaryPath ?? resolveAgyBinary()
+    const args = buildAgySpawnArgs(options)
+    const binary = options.binaryPath ?? resolveAgyBinary((options.env ?? process.env) as NodeJS.ProcessEnv)
     this.binary = binary
     this.proc = spawn(
       binary,
@@ -961,14 +990,15 @@ export class AcpProcess {
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */
   async authenticate(params?: AcpAuthenticateParams): Promise<any | undefined> {
+    const authEnv = (this.options.env ?? process.env) as NodeJS.ProcessEnv
     const rawMethod = params?.methodId ?? this.options.authMethod
     const methodId =
       rawMethod && (KNOWN_AUTH_METHODS as readonly string[]).includes(rawMethod)
         ? rawMethod
-        : resolveAcpAuthMethod(process.env, this.options.authMethod)
+        : resolveAcpAuthMethod(authEnv, this.options.authMethod)
     if (
       methodId === "gemini-api-key" &&
-      !process.env.GEMINI_API_KEY?.trim() &&
+      !authEnv.GEMINI_API_KEY?.trim() &&
       !params?.apiKey?.trim()
     ) {
       throw new Error(

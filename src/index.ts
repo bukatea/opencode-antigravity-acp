@@ -42,17 +42,36 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   }))
 }
 
-function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+const OPENCODE_FIRST_MESSAGE_RE = /<message>([\s\S]*)<\/message>/i
+const OPENCODE_CONVERSATION_RETITLE_RE = /<conversation>[\s\S]*<\/conversation>[\s\S]*\bCurrent title:/i
+const OPENCODE_RETITLE_RE = /(?:<conversation>[\s\S]*?<\/conversation>|\bCurrent title:)/i
+
+export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
+    const raw = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
       .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (raw.trim()) {
+      // Re-title prompt carrying both <conversation> and "Current title:" wins even
+      // if the quoted conversation itself contains a literal "<message>...</message>".
+      if (OPENCODE_CONVERSATION_RETITLE_RE.test(raw)) return ""
+      // Check OpenCode's first-message wrapper before loose re-title markers so a first
+      // user message mentioning "Current title:" or <conversation> isn't misclassified.
+      const firstMatch = OPENCODE_FIRST_MESSAGE_RE.exec(raw)
+      if (firstMatch) {
+        const text = firstMatch[1].replace(/\s+/g, " ").trim()
+        if (!text) return ""
+        return text.length > 60 ? `${text.slice(0, 57)}...` : text
+      }
+      // OpenCode re-title prompts carry the existing conversation + "Current title:".
+      // Return empty string so OpenCode skips calling the model without overwriting the title.
+      if (OPENCODE_RETITLE_RE.test(raw)) return ""
+      const text = raw.replace(/\s+/g, " ").trim()
+      if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    }
     if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
   // An image- or file-only first message still gets a local title instead of an ACP turn.
@@ -170,14 +189,21 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Avoid burning an ACP session/turn just to auto-title new threads
+      // Avoid burning an ACP session/turn just to auto-title new threads.
+      // Record derived fallback titles so agy's real `session_info_update` AI title
+      // can upgrade the fallback ~1-2s later without overwriting user-renamed titles.
       yield* ctx.session.hook(
         "title",
         (input) =>
           Effect.sync(() => {
-            if (input.result) return
+            if (input.result !== undefined) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
+            if (derived !== undefined) {
+              input.result = derived
+              if (derived.length > 0) {
+                bridge.recordFallbackTitle(input.sessionID, derived)
+              }
+            }
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

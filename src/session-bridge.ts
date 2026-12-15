@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -48,6 +49,14 @@ import {
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
+import {
+  SessionEnvUnavailableError,
+  buildSessionSpawnEnv,
+  isCitySessionMetadata,
+  resolveSessionEnv,
+  type ResolvedSessionEnv,
+  type SessionEnvResolveOptions,
+} from "./session-env.js"
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
@@ -168,6 +177,10 @@ interface ActiveTurn {
   freshHandoffSessionId?: string
   /** ACP session ID whose preamble must be re-armed if cancelled before output. */
   preambleSessionId?: string
+  /** Session instructions delivered on this turn (re-armed if cancelled before output). */
+  instructionsDelivered?: { readonly acpSessionId: string; readonly signature: string }
+  /** Prior delivered-instructions marker before this turn, restored on unstarted re-arm. */
+  previousInstructionsDelivered?: { readonly acpSessionId: string; readonly signature: string }
   /** Trailing user-message run being delivered by this turn (committed on first ACP update/settle). */
   pendingDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
   promptResult?: AcpPromptResult
@@ -185,8 +198,16 @@ interface BridgeSession {
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
+  /** Fallback title derived by our `title` hook, eligible for upgrade by `session_info_update`. */
+  fallbackTitle?: string
   /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
   titleUpdating?: boolean
+  /** Cached latest session info (metadata/location) from `ctx.session.get`. */
+  sessionInfo?: unknown
+  /** SHA-256 signature of the per-session env & extraDirs bound to `s.proc`. */
+  envSignature?: string
+  /** Delivered explicit OpenCode session instruction entries for the current `acpSessionId`. */
+  deliveredInstructions?: { readonly acpSessionId: string; readonly signature: string }
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
@@ -267,6 +288,7 @@ interface WarmSpare {
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
+const INSTRUCTIONS_STORAGE_KEY_PREFIX = "antigravity-acp:instructions:"
 const COMPACTION_STORAGE_KEY_PREFIX = "antigravity-acp:compaction:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
@@ -579,6 +601,11 @@ export class SessionBridgeManager {
   private idleSessions = new Set<BridgeSession>() // oldest idle first
   private retirements = new Set<Promise<void>>()
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly resolveSessionEnvFn: (
+    sessionID: string,
+    sessionInfo: unknown,
+    options?: SessionEnvResolveOptions,
+  ) => ResolvedSessionEnv | undefined
   private readonly defaultCodeModeEnabled: boolean
   private readonly defaultAuthMethod?: AcpAuthMethodId
   private readonly defaultAgyBin?: string
@@ -597,6 +624,11 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      readonly resolveSessionEnv?: (
+        sessionID: string,
+        sessionInfo: unknown,
+        options?: SessionEnvResolveOptions,
+      ) => ResolvedSessionEnv | undefined
       readonly defaultCodeModeEnabled?: boolean
       readonly defaultAuthMethod?: AcpAuthMethodId
       readonly defaultAgyBin?: string
@@ -654,6 +686,7 @@ export class SessionBridgeManager {
             opts.includeDefaultCustomizations ?? this.defaultIncludeDefaultCustomizations,
         }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    this.resolveSessionEnvFn = options?.resolveSessionEnv ?? resolveSessionEnv
     this.defaultCodeModeEnabled = options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options)
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
@@ -1207,6 +1240,8 @@ export class SessionBridgeManager {
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
+        s.envSignature = undefined
+        s.deliveredInstructions = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastTitleSent = undefined
@@ -1297,6 +1332,7 @@ export class SessionBridgeManager {
               this.activeProcs.delete(wedged)
             }
             s.proc = undefined
+            s.envSignature = undefined
             s.acpSessionId = undefined
             if (s.settlingPrompt === settling) s.settlingPrompt = undefined
           }
@@ -1308,6 +1344,7 @@ export class SessionBridgeManager {
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
+        s.deliveredInstructions = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastTitleSent = undefined
@@ -1464,6 +1501,9 @@ export class SessionBridgeManager {
     }
     if (turn.preambleSessionId && s.acpSessionId === turn.preambleSessionId) {
       s.pendingPreambleSessionId = turn.preambleSessionId
+    }
+    if (turn.instructionsDelivered && s.acpSessionId === turn.instructionsDelivered.acpSessionId) {
+      s.deliveredInstructions = turn.previousInstructionsDelivered
     }
   }
 
@@ -1822,12 +1862,22 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  recordFallbackTitle(sessionID: string, title: string): void {
+    const trimmed = title.trim()
+    if (!trimmed) return
+    const s = this.getOrCreateSession(sessionID)
+    s.fallbackTitle = trimmed
+  }
+
   private async runStorageRemove(sessionID: string): Promise<void> {
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+    try {
+      await Effect.runPromise(this.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${COMPACTION_STORAGE_KEY_PREFIX}${sessionID}`))
@@ -1872,6 +1922,99 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private async runInstructionsDeliveredGet(
+    sessionID: string,
+  ): Promise<{ readonly acpSessionId: string; readonly signature: string } | undefined> {
+    try {
+      const val = await Effect.runPromise(
+        this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`),
+      )
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const rec = val as { acpSessionId?: unknown; signature?: unknown }
+        if (
+          typeof rec.acpSessionId === "string" &&
+          rec.acpSessionId.length > 0 &&
+          typeof rec.signature === "string" &&
+          rec.signature.length > 0
+        ) {
+          return { acpSessionId: rec.acpSessionId, signature: rec.signature }
+        }
+      }
+      if (typeof val === "string") {
+        const sep = val.lastIndexOf(":")
+        if (sep > 0 && sep < val.length - 1) {
+          return { acpSessionId: val.slice(0, sep), signature: val.slice(sep + 1) }
+        }
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private async runInstructionsDeliveredSet(
+    sessionID: string,
+    acpSessionId: string,
+    signature: string,
+  ): Promise<void> {
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`, {
+          acpSessionId,
+          signature,
+        }),
+      )
+    } catch {}
+  }
+
+  /**
+   * Loads explicit per-session OpenCode instruction entries (such as Gas City's
+   * `gas-city-prime` role prompt and `exac-rig-guidance`) set via
+   * `/api/experimental/session/:id/instructions/entries/:key`. Interactive
+   * sessions have none, so this returns `undefined` with zero prompt overhead.
+   */
+  private async loadSessionInstructions(
+    sessionID: string,
+  ): Promise<{ readonly text: string; readonly signature: string } | undefined> {
+    const entryApi = (this.ctx.session as any)?.instructions?.entry
+    if (!entryApi || typeof entryApi.list !== "function") return undefined
+    let rows: unknown
+    try {
+      rows = await Effect.runPromise(entryApi.list({ sessionID: sessionID as any }))
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(rows) || rows.length === 0) return undefined
+    const entries = rows
+      .filter(
+        (row): row is { key: string; value: string } =>
+          !!row &&
+          typeof row === "object" &&
+          typeof (row as any).key === "string" &&
+          (row as any).key.trim().length > 0 &&
+          typeof (row as any).value === "string" &&
+          (row as any).value.trim().length > 0,
+      )
+      .map((row) => ({ key: row.key.trim(), value: row.value.trim() }))
+    if (entries.length === 0) return undefined
+    const priority = (key: string): number =>
+      key === "gas-city-prime" ? 0 : key === "exac-rig-guidance" ? 1 : 2
+    entries.sort((a, b) => {
+      const pa = priority(a.key)
+      const pb = priority(b.key)
+      if (pa !== pb) return pa - pb
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+    })
+    const text = entries
+      .map(
+        (e) =>
+          `<session_instructions name="${e.key.replaceAll('"', "&quot;")}">\n${e.value}\n</session_instructions>`,
+      )
+      .join("\n\n")
+    const signature = createHash("sha256").update(text).digest("hex")
+    return { text, signature }
+  }
+
   private async ensureAcpSession(
     s: BridgeSession,
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
@@ -1902,6 +2045,13 @@ export class SessionBridgeManager {
         continue
       }
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+        // Re-check per-session tool environment (e.g. City session-env.json updated
+        // between turns): if the env or extraDirs changed, break straight into
+        // `startPromise` so recycling and respawn are serialized under `s.startLock`.
+        const liveResolvedEnv = this.resolveSessionEnvFn(s.sessionID, s.sessionInfo, { cwd: s.cwd })
+        if (liveResolvedEnv?.signature !== s.envSignature) {
+          break
+        }
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
         // (warmed empty list, or mid-session tool/agent change), refresh the
@@ -1982,15 +2132,26 @@ export class SessionBridgeManager {
     // would otherwise shrink a plain `let` to its `undefined` initializer.
     const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
     const startPromise = (async () => {
+      let sessionInfo: unknown
       try {
         const info = await Effect.runPromise(
           this.ctx.session.get({ sessionID: s.sessionID as any }),
         )
+        sessionInfo = info
+        s.sessionInfo = info
         const dir = (info as any)?.location?.directory ?? (info as any)?.directory
         if (typeof dir === "string" && dir.length > 0) {
           s.cwd = dir
         }
       } catch {}
+
+      const resolvedEnv = this.resolveSessionEnvFn(s.sessionID, sessionInfo, { cwd: s.cwd })
+      if (!resolvedEnv && isCitySessionMetadata(sessionInfo)) {
+        throw new SessionEnvUnavailableError(
+          `Refusing to start Antigravity ACP for City session ${s.sessionID}: private session environment file is missing or invalid.`,
+        )
+      }
+      const spawnEnv = resolvedEnv ? buildSessionSpawnEnv(resolvedEnv.env, process.env) : undefined
 
       if (this.disposed) throw new PluginDisposedError()
       const codeModeEnabled = s.codeModeEnabled
@@ -2004,25 +2165,47 @@ export class SessionBridgeManager {
       throwIfStale()
 
       let disposedByBridge = false
-      // Reuse the session's live proc when it survived a soft handoff reset
-      // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-      // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
+      // Reuse the session's live proc when it survived a soft handoff reset AND
+      // its bound env still matches (no respawn/re-auth: MCP servers attach per
+      // session/new). Otherwise claim a pre-warmed spare only when this session
+      // needs no custom per-session env and matches cwd. Otherwise spawn fresh.
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
       const spare = this.warmSpare
-      if (s.proc && !s.proc.isClosed) {
+      if (s.proc && !s.proc.isClosed && s.envSignature === resolvedEnv?.signature) {
+        if (s.acpSessionId) {
+          adoption.winner = { proc: s.proc, acpSessionId: s.acpSessionId }
+          return
+        }
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (
+        !resolvedEnv &&
+        spare &&
+        !spare.proc.isClosed &&
+        spare.cwd === s.cwd &&
+        !spare.holder.owner
+      ) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
         claimedSpare = true
       } else {
+        if (s.proc && !s.proc.isClosed) {
+          const staleProc = s.proc
+          this.intentionallyDisposed.add(staleProc)
+          this.activeProcs.delete(staleProc)
+          s.proc = undefined
+          s.envSignature = undefined
+          await staleProc.dispose().catch(() => {})
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+        }
         proc = this.createProcFn({
           cwd: s.cwd,
+          env: spawnEnv,
+          extraDirs: resolvedEnv?.extraDirs,
           dangerouslySkipPermissions: false,
           onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
@@ -2101,11 +2284,14 @@ export class SessionBridgeManager {
         const deliveredPreambleId = freshSession
           ? undefined
           : await this.runPreambleDeliveredGet(s.sessionID)
+        const deliveredInstructions = freshSession
+          ? undefined
+          : await this.runInstructionsDeliveredGet(s.sessionID)
         if (this.disposed) throw new PluginDisposedError()
         // Mode flipped (or session reset) while this start was in flight:
         // let the catch block dispose the stale proc without installing it.
         throwIfStale()
-        if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+        if (s.proc && s.proc !== proc && !s.proc.isClosed && s.acpSessionId) {
           // Lost a concurrent-start race after the entry check (defense in
           // depth — the join loop above normally prevents this): dispose our
           // just-created proc and adopt the winner instead of orphaning it.
@@ -2116,10 +2302,15 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
+        s.envSignature = resolvedEnv?.signature
         // A replacement process has not applied the previous owner's settings.
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.acpSessionId = resumedSessionId ?? String(res.sessionId)
+        s.deliveredInstructions =
+          deliveredInstructions && deliveredInstructions.acpSessionId === s.acpSessionId
+            ? deliveredInstructions
+            : undefined
         if (!freshSession && deliveredPreambleId === undefined && s.pendingPreambleSessionId !== s.acpSessionId) {
           // Pre-upgrade resume: sessions stored before the preamble marker
           // existed have an id but no marker, and already own history — treat
@@ -2689,13 +2880,23 @@ export class SessionBridgeManager {
         Effect.runFork(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
-              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
+              const currentTitle = (info as any)?.title
+              const isFallback = s.fallbackTitle !== undefined && currentTitle === s.fallbackTitle
+              if (
+                !info ||
+                typeof info !== "object" ||
+                (!isDefaultSessionTitle(currentTitle) && !isFallback)
+              ) {
+                if (info && typeof info === "object" && !isDefaultSessionTitle(currentTitle)) {
+                  s.fallbackTitle = undefined
+                }
                 return Effect.void
               }
               return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
                 Effect.tap(() =>
                   Effect.sync(() => {
                     s.lastTitleSent = title
+                    s.fallbackTitle = undefined
                   }),
                 ),
               )
@@ -3221,8 +3422,27 @@ export class SessionBridgeManager {
 
         void (async () => {
           try {
+            let ephemeralInfo = this.sessions.get(sessionID)?.sessionInfo
+            if (ephemeralInfo === undefined) {
+              try {
+                ephemeralInfo = await Effect.runPromise(
+                  this.ctx.session.get({ sessionID: sessionID as any }),
+                )
+              } catch {}
+            }
+            const resolvedEnv = this.resolveSessionEnvFn(sessionID, ephemeralInfo, { cwd })
+            if (!resolvedEnv && isCitySessionMetadata(ephemeralInfo)) {
+              throw new SessionEnvUnavailableError(
+                `Refusing ephemeral Antigravity ACP stream for City session ${sessionID}: private session environment file is missing or invalid.`,
+              )
+            }
+            const spawnEnv = resolvedEnv
+              ? buildSessionSpawnEnv(resolvedEnv.env, process.env)
+              : undefined
             proc = this.createProcFn({
               cwd,
+              env: spawnEnv,
+              extraDirs: resolvedEnv?.extraDirs,
               dangerouslySkipPermissions: false,
               onPermissionRequest: async () => ({ outcome: "cancelled" }),
               onElicitation: async () => ({ action: "decline" }),
@@ -3762,6 +3982,7 @@ export class SessionBridgeManager {
           s.lastCompactionFingerprint = compactionFingerprint
           await bridge.runCompactionFingerprintSet(sessionID, compactionFingerprint)
         }
+        const sessionInstructions = await bridge.loadSessionInstructions(s.sessionID)
         options.abortSignal?.throwIfAborted()
         const trailingRun = inspectTrailingUserRun(options.prompt)
         const alreadyDelivered =
@@ -3834,6 +4055,23 @@ export class SessionBridgeManager {
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
           s.pendingFreshHandoff = undefined
+          // Deliver explicit OpenCode session instruction entries (e.g. Gas City's
+          // `gas-city-prime` role prompt and `exac-rig-guidance`) once per ACP session
+          // or whenever their content changes; re-armed if cancelled/failed before output.
+          let consumedInstructions:
+            | { readonly acpSessionId: string; readonly signature: string }
+            | undefined
+          if (
+            sessionInstructions &&
+            (s.deliveredInstructions?.acpSessionId !== acpSessionId ||
+              s.deliveredInstructions?.signature !== sessionInstructions.signature)
+          ) {
+            consumedInstructions = { acpSessionId, signature: sessionInstructions.signature }
+            turn.previousInstructionsDelivered = s.deliveredInstructions
+            turn.instructionsDelivered = consumedInstructions
+            s.deliveredInstructions = consumedInstructions
+            promptBlocks.unshift({ type: "text", text: sessionInstructions.text })
+          }
           // Consumed here but persisted only after the prompt settles
           // successfully: a failed first prompt retries with the preamble.
           let consumedPreambleSessionId: string | undefined
@@ -3873,6 +4111,13 @@ export class SessionBridgeManager {
                   // Fire-and-forget like before: settling has happened, and an
                   // await here would delay turn teardown by storage round-trips.
                   void bridge.runPreambleDeliveredSet(s.sessionID, consumedPreambleSessionId)
+                }
+                if (consumedInstructions !== undefined) {
+                  void bridge.runInstructionsDeliveredSet(
+                    s.sessionID,
+                    consumedInstructions.acpSessionId,
+                    consumedInstructions.signature,
+                  )
                 }
               } else {
                 bridge.rearmUnstartedSessionState(s, turn)
