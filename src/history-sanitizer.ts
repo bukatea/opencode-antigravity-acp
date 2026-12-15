@@ -774,6 +774,33 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   return chunks.join("\n").trim()
 }
 
+function isCompactionCheckpointLine(line: string): boolean {
+  return (
+    line.includes("<conversation-checkpoint>") ||
+    line.includes("[Prior conversation summary]\n") ||
+    line.endsWith("[Prior conversation checkpoint]")
+  )
+}
+
+function trimOverBudgetLine(line: string, budget: number): string | undefined {
+  if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) return undefined
+  const allowed = budget - HANDOFF_TRUNCATION_MARKER.length - 2
+  // For an oversized `<conversation-checkpoint>`, preserve `<summary>...</summary>`
+  // at the top and keep the *tail* of `<recent-context>` (newest turns) instead of
+  // chopping off the end where the latest user state lives.
+  const summaryEnd = line.indexOf("</summary>")
+  if (summaryEnd !== -1 && line.includes("<conversation-checkpoint>")) {
+    const headEnd = summaryEnd + "</summary>".length
+    if (headEnd < allowed - 32) {
+      const head = line.slice(0, headEnd)
+      const tailBudget = Math.max(0, allowed - head.length - 1)
+      const tail = line.slice(Math.max(headEnd, line.length - tailBudget))
+      return `${head}${HANDOFF_TRUNCATION_MARKER}\n${tail}`
+    }
+  }
+  return `${line.slice(0, allowed)}${HANDOFF_TRUNCATION_MARKER}`
+}
+
 /**
  * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
  * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
@@ -804,23 +831,32 @@ export function buildTextOnlyHandoffPromptBlocks(
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
   }
 
-  // Newest-first budget: drop oldest lines first so the most recent context survives.
-  // The header line is framing overhead reserved up front (the "\n\n"
-  // separators and trailing newline are already counted by the +2 per line
-  // below), so the entire historical block (excluding the latest user prompt)
-  // never exceeds maxChars. The truncation marker length is reserved too.
+  // Newest-first budget: drop oldest non-checkpoint lines first so the latest
+  // compaction checkpoint summary survives alongside the newest turns.
   const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
   const budget = Math.max(0, maxChars - framingOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
+  let pinnedCheckpointIdx = -1
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (isCompactionCheckpointLine(lines[i])) {
+      pinnedCheckpointIdx = i
+      break
+    }
+  }
   while (lines.length > 1 && total > budget) {
-    const dropped = lines.shift()!
+    const dropIdx =
+      pinnedCheckpointIdx === 0 && lines.length > 1 ? 1 : 0
+    const [dropped] = lines.splice(dropIdx, 1)
     total -= dropped.length + 2
+    if (pinnedCheckpointIdx > dropIdx) pinnedCheckpointIdx--
+    else if (pinnedCheckpointIdx === dropIdx) pinnedCheckpointIdx = -1
   }
   if (lines.length === 1 && lines[0].length + 2 > budget) {
-    if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) {
+    const trimmed = trimOverBudgetLine(lines[0], budget)
+    if (trimmed === undefined) {
       lines.length = 0
     } else {
-      lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
+      lines[0] = trimmed
     }
   }
 
@@ -944,7 +980,8 @@ export function extractCompactionCheckpointFingerprint(
   prompt: LanguageModelV3Prompt,
 ): string | undefined {
   let latestCheckpoint: string | undefined
-  for (const msg of prompt) {
+  for (let idx = 0; idx < prompt.length; idx++) {
+    const msg = prompt[idx]
     if (msg.role === "system" || !Array.isArray(msg.content)) continue
     for (const part of msg.content) {
       if (!part || typeof part !== "object" || part.type !== "text") continue
@@ -956,11 +993,10 @@ export function extractCompactionCheckpointFingerprint(
         latestCheckpoint = match[0]
       }
       const trimmed = text.trim()
-      if (
-        trimmed.startsWith("[Prior conversation summary]\n") ||
-        trimmed === "[Prior conversation checkpoint]"
-      ) {
+      if (trimmed.startsWith("[Prior conversation summary]\n")) {
         latestCheckpoint = trimmed
+      } else if (trimmed === "[Prior conversation checkpoint]") {
+        latestCheckpoint = `${trimmed}#${idx}`
       }
     }
   }

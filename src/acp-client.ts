@@ -494,7 +494,10 @@ export function resolveAgyGeminiDir(
  * When `homeDirOverride` is set and `source.HOME` is absent, sets `HOME` to
  * `homeDirOverride`. When `source.HOME` already names a different isolated home
  * (for example an Exac City private HOME), `HOME` and `XDG_*` are preserved
- * untouched because `AcpProcess` passes `--gemini-dir <homeDirOverride>/.gemini`.
+ * untouched because `AcpProcess` passes `--gemini-dir <homeDirOverride>/.gemini`
+ * and sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for OAuth flows so `agy` reads
+ * `<homeDirOverride>/.gemini/antigravity-cli/antigravity-oauth-token-unified`
+ * directly instead of stalling on an inaccessible OS keyring on macOS or headless Linux.
  * When the effective auth method is an OAuth browser flow (`oauth-personal`
  * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
  * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
@@ -515,6 +518,12 @@ export function buildAgySpawnEnv(
   }
   const method = resolveAcpAuthMethod(source as NodeJS.ProcessEnv, optionOverride)
   if (method === "oauth-personal" || method === "oauth-business") {
+    if (
+      resolveAgyGeminiDir(source, homeDirOverride) &&
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === undefined
+    ) {
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
+    }
     if (platform === "win32") {
       const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k) => k.toLowerCase()))
       for (const key of Object.keys(env)) {
@@ -1010,7 +1019,7 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      return await this.request("authenticate", payload, 10_000)
+      return await this.request("authenticate", payload, 25_000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined

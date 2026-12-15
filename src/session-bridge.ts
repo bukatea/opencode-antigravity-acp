@@ -181,6 +181,10 @@ interface ActiveTurn {
   instructionsDelivered?: { readonly acpSessionId: string; readonly signature: string }
   /** Prior delivered-instructions marker before this turn, restored on unstarted re-arm. */
   previousInstructionsDelivered?: { readonly acpSessionId: string; readonly signature: string }
+  /** Compaction checkpoint fingerprint applied by this turn (re-armed if cancelled before output). */
+  compactionFingerprintApplied?: string
+  /** Prior compaction checkpoint fingerprint before this turn, restored on unstarted re-arm. */
+  previousCompactionFingerprint?: string
   /** Trailing user-message run being delivered by this turn (committed on first ACP update/settle). */
   pendingDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
   promptResult?: AcpPromptResult
@@ -1505,6 +1509,9 @@ export class SessionBridgeManager {
     if (turn.instructionsDelivered && s.acpSessionId === turn.instructionsDelivered.acpSessionId) {
       s.deliveredInstructions = turn.previousInstructionsDelivered
     }
+    if (turn.compactionFingerprintApplied !== undefined) {
+      s.lastCompactionFingerprint = turn.previousCompactionFingerprint
+    }
   }
 
   private yieldTurnForSteer(s: BridgeSession, turn: ActiveTurn): void {
@@ -2090,6 +2097,7 @@ export class SessionBridgeManager {
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
+            s.lastContextUsed = undefined
             s.lastError = null
             if (s.mode !== "default") {
               await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
@@ -2914,7 +2922,10 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+      // Ignore non-positive readings (`used: 0`) so a trailing zero usage_update
+      // never erases a live positive context-window reading and disables the
+      // multi-step cumulative token clamp in `buildUsage`.
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
         s.lastContextUsed = update.used
       }
       return
@@ -3319,7 +3330,8 @@ export class SessionBridgeManager {
     const systemTexts = options.prompt
       .filter((m) => m.role === "system" && typeof m.content === "string" && m.content.trim().length > 0)
       .map((m) => String(m.content).trim())
-    const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 24_000 })
+    const ephemeralMaxChars = requestKind === "compaction" ? 128_000 : 24_000
+    const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: ephemeralMaxChars })
     if (systemTexts.length > 0) {
       promptBlocks.unshift({ type: "text", text: `${systemTexts.join("\n\n")}\n` })
     }
@@ -3328,6 +3340,7 @@ export class SessionBridgeManager {
     let closed = false
     let openTextId: string | undefined
     let openReasoningId: string | undefined
+    let ephemeralContextUsed: number | undefined
     let partSeq = 0
     let acpSessionId: string | undefined
     let proc: AcpProcess | undefined
@@ -3449,6 +3462,12 @@ export class SessionBridgeManager {
               onUpdate: (_sid, update) => {
                 if (closed) return
                 const kind = update.sessionUpdate
+                if (kind === "usage_update") {
+                  if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
+                    ephemeralContextUsed = update.used
+                  }
+                  return
+                }
                 if (kind === "agent_thought_chunk") {
                   const text = (update.content as any)?.text
                   if (typeof text !== "string" || text.length === 0) return
@@ -3519,7 +3538,7 @@ export class SessionBridgeManager {
                 unified: result?.stopReason === "max_tokens" ? "length" : "stop",
                 raw: result?.stopReason ?? "end_turn",
               },
-              usage: buildUsage(result?.usage),
+              usage: buildUsage(result?.usage, ephemeralContextUsed),
               providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
             })
             safeClose()
@@ -3978,10 +3997,11 @@ export class SessionBridgeManager {
           // on its first real turn.
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
-        if (compactionFingerprint !== undefined && s.lastCompactionFingerprint !== compactionFingerprint) {
-          s.lastCompactionFingerprint = compactionFingerprint
-          await bridge.runCompactionFingerprintSet(sessionID, compactionFingerprint)
-        }
+        const pendingCompactionFingerprint =
+          compactionFingerprint !== undefined && s.lastCompactionFingerprint !== compactionFingerprint
+            ? compactionFingerprint
+            : undefined
+        const previousCompactionFingerprint = s.lastCompactionFingerprint
         const sessionInstructions = await bridge.loadSessionInstructions(s.sessionID)
         options.abortSignal?.throwIfAborted()
         const trailingRun = inspectTrailingUserRun(options.prompt)
@@ -3989,7 +4009,7 @@ export class SessionBridgeManager {
           s.lastDeliveredUserTail?.acpSessionId === acpSessionId
             ? s.lastDeliveredUserTail.run
             : undefined
-        const handoffMaxChars = needsCompactionReset ? 32_000 : 16_000
+        const handoffMaxChars = needsCompactionReset ? 96_000 : 16_000
         const promptBlocks =
           needsHandoff ||
           (needsCompactionReset && nonSystemTurnCount > 1) ||
@@ -4073,6 +4093,13 @@ export class SessionBridgeManager {
             promptBlocks.unshift({ type: "text", text: sessionInstructions.text })
           }
           // Consumed here but persisted only after the prompt settles
+          // successfully: a failed first prompt retries with the compaction reset.
+          if (pendingCompactionFingerprint !== undefined) {
+            turn.previousCompactionFingerprint = previousCompactionFingerprint
+            turn.compactionFingerprintApplied = pendingCompactionFingerprint
+            s.lastCompactionFingerprint = pendingCompactionFingerprint
+          }
+          // Consumed here but persisted only after the prompt settles
           // successfully: a failed first prompt retries with the preamble.
           let consumedPreambleSessionId: string | undefined
           if (s.pendingPreambleSessionId === acpSessionId) {
@@ -4118,6 +4145,9 @@ export class SessionBridgeManager {
                     consumedInstructions.acpSessionId,
                     consumedInstructions.signature,
                   )
+                }
+                if (pendingCompactionFingerprint !== undefined) {
+                  void bridge.runCompactionFingerprintSet(s.sessionID, pendingCompactionFingerprint)
                 }
               } else {
                 bridge.rearmUnstartedSessionState(s, turn)

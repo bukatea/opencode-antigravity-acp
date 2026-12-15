@@ -10,6 +10,10 @@ import {
   resolveAgyGeminiDir,
   type AcpProcessOptions,
 } from "../src/acp-client.js"
+import {
+  buildTextOnlyHandoffPromptBlocks,
+  extractCompactionCheckpointFingerprint,
+} from "../src/history-sanitizer.js"
 import { summarizeTitleFromMessages } from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 import { buildSessionSpawnEnv, resolveSessionEnv } from "../src/session-env.js"
@@ -569,5 +573,151 @@ describe("Title unwrapping & session_info_update upgrade (ses_d84bc5b93ffeRzf8UY
     expect(currentTitle).toBe("My Custom Session Name")
 
     await bridge.disposeAll()
+  })
+})
+
+describe("Isolated HOME file token storage & compaction/usage hardening", () => {
+  test("buildAgySpawnEnv enables AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 only for isolated-HOME OAuth flows", () => {
+    const isolated = buildAgySpawnEnv(
+      { HOME: "/Users/ezeke/.local/share/exac/exac-1/home", GC_AGENT: "mayor" },
+      "darwin",
+      "oauth-personal",
+      "/Users/ezeke",
+    )
+    expect(isolated.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1")
+    expect(isolated.HOME).toBe("/Users/ezeke/.local/share/exac/exac-1/home")
+
+    // Caller override is respected
+    const explicitOff = buildAgySpawnEnv(
+      {
+        HOME: "/projects/shane/exac-1-worker/home",
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "0",
+      },
+      "linux",
+      "oauth-personal",
+      "/home/shane",
+    )
+    expect(explicitOff.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("0")
+
+    // Non-isolated HOME and API-key flows are untouched
+    const sameHome = buildAgySpawnEnv({ HOME: "/Users/ezeke" }, "darwin", "oauth-personal", "/Users/ezeke")
+    expect(sameHome.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+
+    const apiKey = buildAgySpawnEnv(
+      { HOME: "/Users/ezeke/.local/share/exac/exac-1/home", GEMINI_API_KEY: "test-key" },
+      "linux",
+      "gemini-api-key",
+      "/Users/ezeke",
+    )
+    expect(apiKey.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+
+    // buildSessionSpawnEnv forwards host AGY_CLI_FORCE_FILE_TOKEN_STORAGE when absent from session env
+    const sessionSpawn = buildSessionSpawnEnv(
+      { HOME: "/tmp/city-home", GC_AGENT: "mayor" },
+      { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", OPENAI_API_KEY: "secret" },
+    )
+    expect(sessionSpawn.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1")
+    expect(sessionSpawn.OPENAI_API_KEY).toBeUndefined()
+  })
+
+  test("usage_update with used=0 does not clobber positive context occupancy clamp", async () => {
+    const { ctx } = makeFakeCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-city-test", undefined, {
+      defaultCodeModeEnabled: false,
+      resolveSessionEnv: () => undefined,
+      createProc: (opts: AcpProcessOptions) => {
+        let closed = false
+        return {
+          get isClosed() {
+            return closed
+          },
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-usage-zero" }),
+          resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          prompt: async (sid: string) => {
+            opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used: 120_000, size: 1_048_576 })
+            opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } })
+            // Trailing used=0 must NOT erase 120_000 and expose raw cumulative 480_000
+            opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0, size: 1_048_576 })
+            return {
+              stopReason: "end_turn",
+              usage: { inputTokens: 480_000, outputTokens: 200 },
+            }
+          },
+          dispose: async () => {
+            closed = true
+          },
+          killImmediate: () => {
+            closed = true
+          },
+        } as any
+      },
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "run checks" }] }],
+      headers: { "x-opencode-session-id": "ses_usage_zero", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await consumeStream(res.stream)
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish?.usage?.inputTokens?.total).toBe(120_000)
+    await bridge.disposeAll()
+  })
+
+  test("buildTextOnlyHandoffPromptBlocks pins compaction checkpoint and preserves tail of oversized recent-context", () => {
+    const checkpoint = [
+      "<conversation-checkpoint>",
+      "<summary>KEY OBJECTIVE: keep City healthy</summary>",
+      "<recent-context>",
+      "OLDER ".repeat(400),
+      "LATEST USER MESSAGE: please check mayor auth",
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+
+    // Case 1: Checkpoint stays pinned when subsequent middle turns exceed budget
+    const blocks1 = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: "OLD MIDDLE ".repeat(300) }] },
+        { role: "user", content: [{ type: "text", text: "newer question" }] },
+        { role: "assistant", content: [{ type: "text", text: "newer answer" }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 3500 },
+    )
+    const hist1 = blocks1[0].type === "text" ? blocks1[0].text : ""
+    expect(hist1).toContain("<summary>KEY OBJECTIVE: keep City healthy</summary>")
+    expect(hist1).not.toContain("OLD MIDDLE OLD MIDDLE")
+
+    // Case 2: Oversized single checkpoint preserves <summary> AND tail of <recent-context>
+    const blocks2 = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "text", text: "now respond" }] },
+      ] as any,
+      { maxChars: 600 },
+    )
+    const hist2 = blocks2[0].type === "text" ? blocks2[0].text : ""
+    expect(hist2).toContain("<summary>KEY OBJECTIVE: keep City healthy</summary>")
+    expect(hist2).toContain("LATEST USER MESSAGE: please check mayor auth")
+
+    // Textless fallback checkpoints at different indices produce distinct fingerprints
+    const fp1 = extractCompactionCheckpointFingerprint([
+      { role: "assistant", content: [{ type: "text", text: "[Prior conversation checkpoint]" }] },
+    ] as any)
+    const fp2 = extractCompactionCheckpointFingerprint([
+      { role: "user", content: [{ type: "text", text: "a" }] },
+      { role: "assistant", content: [{ type: "text", text: "[Prior conversation checkpoint]" }] },
+    ] as any)
+    expect(fp1).toBeDefined()
+    expect(fp2).toBeDefined()
+    expect(fp1).not.toBe(fp2)
   })
 })
