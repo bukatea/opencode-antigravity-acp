@@ -155,6 +155,8 @@ interface ActiveTurn {
   steered?: boolean
   /** Inbox IDs that requested a steer for this turn (cleared on cancel/deliver). */
   readonly steerInboxIds?: Set<string>
+  /** Short settle timer for steers carried over from a yield/startup transition. */
+  steerCheckTimer?: ReturnType<typeof setTimeout>
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -216,6 +218,12 @@ interface BridgeSession {
   /** Bounded set of recently settled/cancelled inbox IDs so async events can't re-trigger steer. */
   deliveredInboxIds?: Set<string>
   /**
+   * Steer inbox IDs that arrived while a turn was yielding or starting up (when
+   * `activeTurn` was absent, already steered, or still in `doStream` setup),
+   * carried into the next turn so back-to-back steers are never dropped.
+   */
+  pendingSteerInboxIds?: Set<string>
+  /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
    * Compared against the live snapshot in `ensureAcpSession` so a warmed
@@ -237,6 +245,7 @@ const COMPACTION_STORAGE_KEY_PREFIX = "antigravity-acp:compaction:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+const CARRIED_STEER_SETTLE_MS = 150
 // OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
 const DEFAULT_SESSION_TITLE_RE =
   /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -394,7 +403,18 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  const promptInput = rawInput ?? derivedInputFromTotal
+  // `agy acp` returns turn-cumulative token sums in `session/prompt` `usage`
+  // (summing input/cached tokens across every internal tool-call step), while
+  // `usage_update.used` tracks live single-request context window occupancy.
+  // Single-step turns report `used === 0` or `used >= promptInput` (often
+  // `input + output`); when `promptInput` exceeds a live `usage_update` reading,
+  // clamp `inputTotal` to `activeContextUsed` so OpenCode's context meter and
+  // compaction trigger reflect actual window occupancy instead of multi-step sums.
+  const inputTotal =
+    promptInput !== undefined && fallbackContext !== undefined && promptInput > fallbackContext
+      ? fallbackContext
+      : (promptInput ?? fallbackContext)
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
@@ -1162,6 +1182,7 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.pendingCompactionReset = undefined
         s.lastCompactionFingerprint = undefined
+        s.pendingSteerInboxIds?.clear()
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1213,7 +1234,7 @@ export class SessionBridgeManager {
             await inFlight
           } catch {}
         }
-        await this.handleInterrupt(sessionID, "Session reset for handoff")
+        await this.handleInterrupt(sessionID, "Session reset for handoff", true)
         const settling = s.settlingPrompt
         if (settling) {
           let settleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1281,14 +1302,35 @@ export class SessionBridgeManager {
     }
   }
 
+  private clearSteerCheckTimer(turn: ActiveTurn | undefined): void {
+    if (turn?.steerCheckTimer) {
+      clearTimeout(turn.steerCheckTimer)
+      turn.steerCheckTimer = undefined
+    }
+  }
+
+  private rememberPendingSteer(s: BridgeSession, inboxID: string): void {
+    const pending = (s.pendingSteerInboxIds ??= new Set())
+    pending.add(inboxID)
+    if (pending.size > 32) {
+      const oldest = pending.values().next().value
+      if (oldest !== undefined) pending.delete(oldest)
+    }
+  }
+
   /**
    * Called synchronously from `session.hook("prompt")`.
-   * If a turn is already active and `delivery === "steer"`, this is guaranteed to
-   * be a new mid-turn steer message rather than the active turn's own prompt.
+   * If a turn is already active (or starting up / carrying pending steers) and
+   * `delivery === "steer"`, treat it as a mid-turn steer rather than overwriting
+   * the current turn's origin prompt ID.
    */
   recordPromptHook(sessionID: string, messageID: string, delivery: string): void {
     const s = this.sessions.get(sessionID)
-    if (s?.activeTurn && !s.activeTurn.promptSettled && !s.activeTurn.abortedOnApiError && !s.activeTurn.steered) {
+    const busy =
+      Boolean(s?.activeTurn) ||
+      (s?.foregroundCount ?? 0) > 0 ||
+      Boolean(s?.pendingSteerInboxIds && s.pendingSteerInboxIds.size > 0)
+    if (busy) {
       if (delivery === "steer") {
         this.requestSteer(sessionID, messageID)
       }
@@ -1306,18 +1348,28 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s) return
     this.rememberSettledInbox(s, inboxID)
-    s.activeTurn?.steerInboxIds?.delete(inboxID)
+    s.pendingSteerInboxIds?.delete(inboxID)
+    const turn = s.activeTurn
+    if (turn?.steerInboxIds) {
+      turn.steerInboxIds.delete(inboxID)
+      if (turn.steerInboxIds.size === 0) {
+        turn.steerPending = false
+        this.clearSteerCheckTimer(turn)
+      }
+    }
   }
 
   handleInboxCancelled(sessionID: string, inboxID: string): void {
     const s = this.sessions.get(sessionID)
     if (!s) return
     this.rememberSettledInbox(s, inboxID)
+    s.pendingSteerInboxIds?.delete(inboxID)
     const turn = s.activeTurn
     if (turn?.steerInboxIds) {
       turn.steerInboxIds.delete(inboxID)
       if (turn.steerInboxIds.size === 0) {
         turn.steerPending = false
+        this.clearSteerCheckTimer(turn)
       }
     }
   }
@@ -1326,17 +1378,25 @@ export class SessionBridgeManager {
    * Requests a clean mid-turn yield so OpenCode's runner promotes a pending
    * `delivery: "steer"` inbox item and resumes the same live ACP session with it.
    * Yields immediately while thinking/streaming; waits for in-flight native tools
-   * to complete before yielding at the tool boundary.
+   * to complete before yielding at the tool boundary. If the session is currently
+   * between turns (e.g. just yielded for an earlier steer or still in `doStream`
+   * setup), records `inboxID` in `pendingSteerInboxIds` so the next turn yields
+   * for it instead of dropping it.
    */
   requestSteer(sessionID: string, inboxID?: string): void {
     const s = this.sessions.get(sessionID)
-    const turn = s?.activeTurn
-    if (!s || !turn || turn.abortedOnApiError || turn.steered || turn.promptSettled) return
-    if (inboxID && (inboxID === turn.originPromptId || s.deliveredInboxIds?.has(inboxID))) return
+    if (!s) return
+    const turn = s.activeTurn
+    if (inboxID && (inboxID === turn?.originPromptId || s.deliveredInboxIds?.has(inboxID))) return
+    if (inboxID) {
+      this.rememberPendingSteer(s, inboxID)
+    }
+    if (!turn || turn.abortedOnApiError || turn.steered || turn.promptSettled) return
     if (inboxID && turn.steerInboxIds) {
       turn.steerInboxIds.add(inboxID)
     }
     turn.steerPending = true
+    this.clearSteerCheckTimer(turn)
     if (turn.activeNativeTools.size === 0 && turn.dispatchedCallIds.size === 0) {
       this.yieldTurnForSteer(s, turn)
     }
@@ -1346,6 +1406,17 @@ export class SessionBridgeManager {
     if (turn.steered || turn.abortedOnApiError || turn.promptSettled) return
     turn.steered = true
     turn.steerPending = false
+    this.clearSteerCheckTimer(turn)
+    // Consume the single oldest steer that this yield is promoting so the next
+    // turn does not spuriously re-yield on it if `session.inbox.delivered` lags,
+    // while preserving any additional back-to-back steer IDs for the next turn.
+    if (s.pendingSteerInboxIds && s.pendingSteerInboxIds.size > 0) {
+      const promotedId =
+        turn.steerInboxIds?.values().next().value ?? s.pendingSteerInboxIds.values().next().value
+      if (promotedId !== undefined) {
+        s.pendingSteerInboxIds.delete(promotedId)
+      }
+    }
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1393,10 +1464,19 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
-  async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
+  async handleInterrupt(
+    sessionID: string,
+    reason = "Cancelled",
+    preservePendingSteers = false,
+  ): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (!s?.activeTurn) return
+    if (!s) return
+    if (!preservePendingSteers) {
+      s.pendingSteerInboxIds?.clear()
+    }
+    if (!s.activeTurn) return
     const turn = s.activeTurn
+    this.clearSteerCheckTimer(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1443,6 +1523,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    this.clearSteerCheckTimer(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -2792,6 +2873,7 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
 
+    this.clearSteerCheckTimer(turn)
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
 
@@ -3558,6 +3640,36 @@ export class SessionBridgeManager {
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn
+        // Carry over any steer inbox IDs that arrived while the previous turn was
+        // yielding or while this turn was still setting up. Give OpenCode's async
+        // `session.inbox.delivered` event a brief settle window in case the item
+        // was already batched into this turn; if it is still pending, yield cleanly.
+        if (s.pendingSteerInboxIds && s.pendingSteerInboxIds.size > 0) {
+          for (const id of [...s.pendingSteerInboxIds]) {
+            if (id === turn.originPromptId || s.deliveredInboxIds?.has(id)) {
+              s.pendingSteerInboxIds.delete(id)
+            } else {
+              turn.steerInboxIds?.add(id)
+            }
+          }
+          if (turn.steerInboxIds && turn.steerInboxIds.size > 0) {
+            turn.steerPending = true
+            turn.steerCheckTimer = setTimeout(() => {
+              turn.steerCheckTimer = undefined
+              if (
+                s.activeTurn === turn &&
+                turn.steerPending &&
+                !turn.steered &&
+                !turn.abortedOnApiError &&
+                !turn.promptSettled &&
+                turn.activeNativeTools.size === 0 &&
+                turn.dispatchedCallIds.size === 0
+              ) {
+                bridge.yieldTurnForSteer(s, turn)
+              }
+            }, CARRIED_STEER_SETTLE_MS)
+          }
+        }
         bridge.notifyChanged(sessionID)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {

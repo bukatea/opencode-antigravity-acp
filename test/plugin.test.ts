@@ -2891,6 +2891,38 @@ describe("Token/context window usage reporting", () => {
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })
+
+  test("e) multi-step cumulative session/prompt usage clamps input/cacheRead to live usage_update.used", async () => {
+    const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
+      // Simulate a long multi-step agy turn: live context occupancy is 236,411,
+      // while promptResult.usage sums cached reads across all internal steps (1,010,279).
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 236_411 })
+      return {
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 1_010_279,
+          cachedReadTokens: 1_010_279,
+          outputTokens: 67_440,
+          thoughtTokens: 29_781,
+          totalTokens: 1_077_719,
+        },
+      }
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "long multi-step turn" }] }],
+      headers: { "x-opencode-session-id": "ses-usage-e-multistep" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish?.usage.inputTokens.total).toBe(236_411)
+    expect(finish?.usage.inputTokens.cacheRead).toBe(236_411)
+    expect(finish?.usage.inputTokens.noCache).toBe(0)
+    expect(finish?.usage.outputTokens.total).toBe(67_440)
+    expect(finish?.usage.outputTokens.reasoning).toBe(29_781)
+    expect(finish?.usage.outputTokens.text).toBe(37_659)
+    await bridge.disposeAll()
+  })
 })
 
 describe("Antigravity questions via OpenCode's question tool", () => {
@@ -3976,6 +4008,195 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       unified: "stop",
       raw: "steered",
     })
+    await bridge.disposeAll()
+  })
+
+  test("back-to-back steer arriving during yield/startup gap carries into the next turn and yields cleanly", async () => {
+    let promptCalls = 0
+    let cancels = 0
+    const pendingResolvers: Array<(res: any) => void> = []
+    const makeFakeProc = (opts: any) => {
+      const state = { closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-steer-gap" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          cancels++
+          pendingResolvers.shift()?.({ stopReason: "cancelled" })
+        },
+        cancel: async () => {
+          cancels++
+          pendingResolvers.shift()?.({ stopReason: "cancelled" })
+        },
+        prompt: async (sid: string) => {
+          promptCalls++
+          if (promptCalls <= 2) {
+            opts.onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `turn-${promptCalls}` },
+            })
+            return await new Promise((resolve) => {
+              pendingResolvers.push(resolve)
+            })
+          }
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Got steer #2!" },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      }
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc as any,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses-steer-gap"
+
+    // Turn 1 starts.
+    bridge.recordPromptHook(sid, "msg-origin", "steer")
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "original" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+    } as any)
+    await waitFor(() => promptCalls === 1)
+
+    // Steer #1 arrives and yields Turn 1 (s.activeTurn becomes undefined).
+    bridge.requestSteer(sid, "msg-steer-1")
+    const parts1 = await readAllParts(res1.stream)
+    expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+
+    // Steer #2 arrives WHILE s.activeTurn is undefined (the yield -> next-turn startup gap).
+    bridge.requestSteer(sid, "msg-steer-2")
+
+    // Turn 2 starts for steer #1; steer #2 was NOT delivered yet, so Turn 2 carries it over and yields.
+    bridge.handleInboxSettled(sid, "msg-steer-1")
+    const res2 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "steer 1" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts2 = await readAllParts(res2.stream)
+    expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+    expect(cancels).toBe(2)
+
+    // Turn 3 runs for steer #2 and completes normally without spurious yields.
+    bridge.handleInboxSettled(sid, "msg-steer-2")
+    const res3 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "steer 2" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts3 = await readAllParts(res3.stream)
+    const text3 = parts3
+      .filter((p): p is { type: "text-delta"; delta: string } => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    expect(text3).toBe("Got steer #2!")
+    expect(parts3.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    await bridge.disposeAll()
+  })
+
+  test("carried-over steer does not spuriously yield if OpenCode settles it during the startup settle window", async () => {
+    let promptCalls = 0
+    const pendingResolvers: Array<(res: any) => void> = []
+    const makeFakeProc = (opts: any) => {
+      const state = { closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-steer-batched" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          pendingResolvers.shift()?.({ stopReason: "cancelled" })
+        },
+        cancel: async () => {
+          pendingResolvers.shift()?.({ stopReason: "cancelled" })
+        },
+        prompt: async (sid: string) => {
+          promptCalls++
+          if (promptCalls === 1) {
+            return await new Promise((resolve) => {
+              pendingResolvers.push(resolve)
+            })
+          }
+          await new Promise((r) => setTimeout(r, 200))
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Batched cleanly" },
+          })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      }
+    }
+
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc as any,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses-steer-batched"
+
+    bridge.recordPromptHook(sid, "msg-origin", "steer")
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "original" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+    } as any)
+    await waitFor(() => promptCalls === 1)
+
+    bridge.requestSteer(sid, "msg-steer-1")
+    await readAllParts(res1.stream)
+
+    // Steer #2 arrives in the gap, then Turn 2 starts and OpenCode delivers BOTH steers within 20ms.
+    bridge.requestSteer(sid, "msg-steer-2")
+    const res2 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "steer 1 + steer 2" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+    } as any)
+    setTimeout(() => {
+      bridge.handleInboxSettled(sid, "msg-steer-1")
+      bridge.handleInboxSettled(sid, "msg-steer-2")
+    }, 20)
+
+    const parts2 = await readAllParts(res2.stream)
+    expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    const text2 = parts2
+      .filter((p): p is { type: "text-delta"; delta: string } => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    expect(text2).toBe("Batched cleanly")
     await bridge.disposeAll()
   })
 
