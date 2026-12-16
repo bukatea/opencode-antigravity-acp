@@ -397,6 +397,8 @@ export interface AcpProcessOptions {
   readonly authMethod?: AcpAuthMethodId
   readonly homeDir?: string
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** OpenCode session ID bound to this per-session `agy acp` process (injected as `OPENCODE_SESSION_ID`). */
+  readonly sessionId?: string
   readonly includeDefaultCustomizations?: boolean
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -502,6 +504,9 @@ export function resolveAgyGeminiDir(
  * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
  * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
  * with the OAuth login. Kept when `gemini-api-key` or `agent-platform` is selected.
+ * Ambient `OPENCODE_SESSION_ID` is always scrubbed so a parent process's session
+ * ID never leaks into an unrelated ACP child; when a real `sessionId` is passed,
+ * `OPENCODE_SESSION_ID` is stamped explicitly for that session.
  * On Windows the match is case-insensitive (env vars are case-insensitive
  * there); exact match everywhere else.
  */
@@ -510,8 +515,20 @@ export function buildAgySpawnEnv(
   platform: NodeJS.Platform = process.platform,
   optionOverride?: unknown,
   homeDirOverride?: string,
+  sessionId?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source }
+  if (platform === "win32") {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "opencode_session_id") delete env[key]
+    }
+  } else {
+    delete env.OPENCODE_SESSION_ID
+  }
+  const trimmedSessionId = sessionId?.trim()
+  if (trimmedSessionId && trimmedSessionId !== "__default__") {
+    env.OPENCODE_SESSION_ID = trimmedSessionId
+  }
   const trimmedHome = homeDirOverride?.trim()
   if (trimmedHome && !source.HOME?.trim()) {
     env.HOME = trimmedHome
@@ -555,7 +572,7 @@ export function buildAgySpawnOptions(
   return {
     cwd: options.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: buildAgySpawnEnv(source, platform, options.authMethod, options.homeDir),
+    env: buildAgySpawnEnv(source, platform, options.authMethod, options.homeDir, options.sessionId),
     detached: platform !== "win32",
     windowsHide: true,
   }

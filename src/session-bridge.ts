@@ -60,6 +60,13 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+/** Fallback key used when a request omits `x-opencode-session-id` (never exported as `OPENCODE_SESSION_ID`). */
+const DEFAULT_SESSION_ID = "__default__"
+
+function realOpenCodeSessionId(sessionID: string | undefined): string | undefined {
+  const trimmed = sessionID?.trim()
+  return trimmed && trimmed !== DEFAULT_SESSION_ID ? trimmed : undefined
+}
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -2159,7 +2166,10 @@ export class SessionBridgeManager {
           `Refusing to start Antigravity ACP for City session ${s.sessionID}: private session environment file is missing or invalid.`,
         )
       }
-      const spawnEnv = resolvedEnv ? buildSessionSpawnEnv(resolvedEnv.env, process.env) : undefined
+      const openCodeSessionId = realOpenCodeSessionId(s.sessionID)
+      const spawnEnv = resolvedEnv
+        ? buildSessionSpawnEnv(resolvedEnv.env, process.env, openCodeSessionId)
+        : undefined
 
       if (this.disposed) throw new PluginDisposedError()
       const codeModeEnabled = s.codeModeEnabled
@@ -2213,6 +2223,7 @@ export class SessionBridgeManager {
         proc = this.createProcFn({
           cwd: s.cwd,
           env: spawnEnv,
+          sessionId: openCodeSessionId,
           extraDirs: resolvedEnv?.extraDirs,
           dangerouslySkipPermissions: false,
           onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
@@ -3449,12 +3460,14 @@ export class SessionBridgeManager {
                 `Refusing ephemeral Antigravity ACP stream for City session ${sessionID}: private session environment file is missing or invalid.`,
               )
             }
+            const openCodeSessionId = realOpenCodeSessionId(sessionID)
             const spawnEnv = resolvedEnv
-              ? buildSessionSpawnEnv(resolvedEnv.env, process.env)
+              ? buildSessionSpawnEnv(resolvedEnv.env, process.env, openCodeSessionId)
               : undefined
             proc = this.createProcFn({
               cwd,
               env: spawnEnv,
+              sessionId: openCodeSessionId,
               extraDirs: resolvedEnv?.extraDirs,
               dangerouslySkipPermissions: false,
               onPermissionRequest: async () => ({ outcome: "cancelled" }),
@@ -3660,7 +3673,7 @@ export class SessionBridgeManager {
           }
         }
         const hdrs = options.headers ?? {}
-        const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
+        const sessionID = String(hdrs["x-opencode-session-id"] ?? DEFAULT_SESSION_ID)
         const rawKind = String(hdrs["x-opencode-request-kind"] ?? "").trim()
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         if (rawKind.length > 0 && rawKind !== "primary") {

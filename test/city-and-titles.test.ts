@@ -324,8 +324,11 @@ describe("City session environment & --gemini-dir isolation", () => {
       await consumeStream(res1.stream)
 
       expect(spawned.length).toBe(2)
+      expect(spawned[0].sessionId).toBeUndefined()
+      expect(spawned[1].sessionId).toBe("ses_mayor")
       expect(spawned[1].env?.GC_AGENT).toBe("mayor")
       expect(spawned[1].env?.GC_SESSION_ID).toBe("e1-mayor-1")
+      expect(spawned[1].env?.OPENCODE_SESSION_ID).toBe("ses_mayor")
 
       // Update session-env.json on disk -> next turn must recycle proc & resume ACP session with new env
       fs.writeFileSync(
@@ -347,7 +350,9 @@ describe("City session environment & --gemini-dir isolation", () => {
       await consumeStream(res2.stream)
 
       expect(spawned.length).toBe(3)
+      expect(spawned[2].sessionId).toBe("ses_mayor")
       expect(spawned[2].env?.GC_SESSION_ID).toBe("e1-mayor-2")
+      expect(spawned[2].env?.OPENCODE_SESSION_ID).toBe("ses_mayor")
       expect(resumedIds).toEqual(["acp-city-1"])
 
       await bridge.disposeAll()
@@ -719,5 +724,252 @@ describe("Isolated HOME file token storage & compaction/usage hardening", () => 
     expect(fp1).toBeDefined()
     expect(fp2).toBeDefined()
     expect(fp1).not.toBe(fp2)
+  })
+})
+
+describe("OPENCODE_SESSION_ID and EXAC_OPENCODE_HEADLESS propagation", () => {
+  test("buildSessionSpawnEnv stamps exact OPENCODE_SESSION_ID, propagates EXAC_OPENCODE_HEADLESS=1, and blocks leaks", () => {
+    const hostEnv = {
+      OPENCODE_SESSION_ID: "ses_parent_leaked",
+      EXAC_OPENCODE_HEADLESS: "1",
+      CLAUDE_CODE_OAUTH_TOKEN: "secret-claude",
+      CLIPROXY_API_KEY: "secret-proxy",
+      OPENAI_API_KEY: "secret-openai",
+      OPENCODE_SERVER_PASSWORD: "secret-password",
+      HTTPS_PROXY: "http://proxy:8080",
+    }
+
+    // Explicit sessionID wins over both hostEnv and any stale value in sessionEnv
+    const withSession = buildSessionSpawnEnv(
+      { GC_AGENT: "polecat", OPENCODE_SESSION_ID: "ses_stale" },
+      hostEnv,
+      "ses_09c802002a9bf5ba41b5c5e350153039",
+    )
+    expect(withSession.OPENCODE_SESSION_ID).toBe("ses_09c802002a9bf5ba41b5c5e350153039")
+    expect(withSession.EXAC_OPENCODE_HEADLESS).toBe("1")
+    expect(withSession.HTTPS_PROXY).toBe("http://proxy:8080")
+    expect(withSession.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
+    expect(withSession.CLIPROXY_API_KEY).toBeUndefined()
+    expect(withSession.OPENAI_API_KEY).toBeUndefined()
+    expect(withSession.OPENCODE_SERVER_PASSWORD).toBeUndefined()
+
+    // Without a real sessionID (omitted, blank, or __default__), OPENCODE_SESSION_ID is never leaked
+    for (const badId of [undefined, "", "   ", "__default__"]) {
+      const env = buildSessionSpawnEnv({ GC_AGENT: "polecat", OPENCODE_SESSION_ID: "ses_stale" }, hostEnv, badId)
+      expect(env.OPENCODE_SESSION_ID).toBeUndefined()
+      expect(env.EXAC_OPENCODE_HEADLESS).toBe("1")
+    }
+
+    // Non-"1" host EXAC_OPENCODE_HEADLESS is not propagated; explicit sessionEnv value is preserved
+    const hostNonOne = buildSessionSpawnEnv({ GC_AGENT: "polecat" }, { EXAC_OPENCODE_HEADLESS: "0" }, "ses_a")
+    expect(hostNonOne.EXAC_OPENCODE_HEADLESS).toBeUndefined()
+
+    const sessionExplicit = buildSessionSpawnEnv(
+      { GC_AGENT: "polecat", EXAC_OPENCODE_HEADLESS: "0" },
+      { EXAC_OPENCODE_HEADLESS: "1" },
+      "ses_a",
+    )
+    expect(sessionExplicit.EXAC_OPENCODE_HEADLESS).toBe("0")
+  })
+
+  test("buildAgySpawnEnv and buildAgySpawnOptions scrub ambient OPENCODE_SESSION_ID and stamp explicit sessionId", () => {
+    const parentEnv = {
+      HOME: "/Users/ezeke/.local/share/exac/exac-1/home",
+      EXAC_OPENCODE_HEADLESS: "1",
+      OPENCODE_SESSION_ID: "ses_parent_should_not_leak",
+      GC_CITY: "/Users/ezeke/exac-1",
+    }
+
+    // No sessionId -> parent OPENCODE_SESSION_ID is scrubbed, EXAC_OPENCODE_HEADLESS preserved
+    const scrubbed = buildAgySpawnEnv(parentEnv, "darwin", "oauth-personal", "/Users/ezeke")
+    expect(scrubbed.OPENCODE_SESSION_ID).toBeUndefined()
+    expect(scrubbed.EXAC_OPENCODE_HEADLESS).toBe("1")
+
+    // Synthetic __default__ placeholder is never stamped
+    const defaultPlaceholder = buildAgySpawnEnv(parentEnv, "darwin", "oauth-personal", "/Users/ezeke", "__default__")
+    expect(defaultPlaceholder.OPENCODE_SESSION_ID).toBeUndefined()
+
+    // Explicit sessionId stamps THIS session's ID and overwrites ambient parent ID
+    const stamped = buildAgySpawnEnv(
+      parentEnv,
+      "linux",
+      "oauth-personal",
+      "/home/shane",
+      "ses_09c802002a9bf5ba41b5c5e350153039",
+    )
+    expect(stamped.OPENCODE_SESSION_ID).toBe("ses_09c802002a9bf5ba41b5c5e350153039")
+    expect(stamped.EXAC_OPENCODE_HEADLESS).toBe("1")
+
+    // Windows scrubs case-insensitively before stamping
+    const winScrubbed = buildAgySpawnEnv({ opencode_session_id: "ses_parent" }, "win32", "oauth-personal")
+    expect(winScrubbed.opencode_session_id).toBeUndefined()
+    expect(winScrubbed.OPENCODE_SESSION_ID).toBeUndefined()
+
+    const winStamped = buildAgySpawnEnv(
+      { opencode_session_id: "ses_parent" },
+      "win32",
+      "oauth-personal",
+      undefined,
+      "ses_win_child",
+    )
+    expect(winStamped.opencode_session_id).toBeUndefined()
+    expect(winStamped.OPENCODE_SESSION_ID).toBe("ses_win_child")
+
+    // buildAgySpawnOptions threads options.sessionId into env
+    const opts = buildAgySpawnOptions(
+      {
+        cwd: "/Users/ezeke/exac-1/.gc/agents/mayor",
+        env: parentEnv,
+        homeDir: "/Users/ezeke",
+        authMethod: "oauth-personal",
+        sessionId: "ses_exact_target",
+      },
+      "darwin",
+    )
+    expect((opts.env as Record<string, string | undefined>).OPENCODE_SESSION_ID).toBe("ses_exact_target")
+    expect((opts.env as Record<string, string | undefined>).EXAC_OPENCODE_HEADLESS).toBe("1")
+  })
+
+  test("SessionBridgeManager isolates OPENCODE_SESSION_ID per session across primary and ephemeral City turns", async () => {
+    const root = makeTempDir("acp-session-id-iso-")
+    const prevParentSid = process.env.OPENCODE_SESSION_ID
+    const prevHeadless = process.env.EXAC_OPENCODE_HEADLESS
+    try {
+      process.env.OPENCODE_SESSION_ID = "ses_host_parent_must_not_leak"
+      process.env.EXAC_OPENCODE_HEADLESS = "1"
+
+      const runsDir = path.join(root, "runs")
+      for (const inc of ["inc_worker_a", "inc_worker_b"]) {
+        const incDir = path.join(runsDir, inc)
+        fs.mkdirSync(incDir, { recursive: true })
+        fs.writeFileSync(
+          path.join(incDir, "session-env.json"),
+          JSON.stringify({
+            GC_AGENT: inc,
+            GC_CITY: root,
+            // Deliberately omit EXAC_OPENCODE_HEADLESS to prove host fallback works too
+          }),
+          { mode: 0o600 },
+        )
+      }
+
+      const spawned: AcpProcessOptions[] = []
+      const incBySession: Record<string, string> = {
+        ses_worker_a: "inc_worker_a",
+        ses_worker_b: "inc_worker_b",
+      }
+      const store = new Map<string, unknown>()
+      const ctx: any = {
+        location: { directory: root },
+        options: {},
+        storage: {
+          get: (k: string) => Effect.sync(() => store.get(k)),
+          set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+          remove: (k: string) => Effect.sync(() => void store.delete(k)),
+        },
+        session: {
+          get: ({ sessionID }: { sessionID: string }) =>
+            Effect.sync(() => ({
+              location: { directory: root },
+              metadata: incBySession[sessionID] ? { exac_incarnation: incBySession[sessionID] } : undefined,
+            })),
+          update: () => Effect.void,
+        },
+        permission: {
+          assert: () => Effect.void,
+        },
+      }
+
+      let seq = 0
+      const bridge = new SessionBridgeManager(ctx, root, undefined, {
+        defaultCodeModeEnabled: false,
+        resolveSessionEnv: (sid, info, opts) => resolveSessionEnv(sid, info, { ...opts, runsDir }),
+        createProc: (opts) => {
+          spawned.push(opts)
+          let closed = false
+          return {
+            get isClosed() {
+              return closed
+            },
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: `acp-iso-${++seq}` }),
+            resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+            setModel: async () => ({}),
+            setMode: async () => ({}),
+            setConfigOption: async () => ({}),
+            prompt: async (sid: string) => {
+              opts.onUpdate?.(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "ok" },
+              })
+              return { stopReason: "end_turn" }
+            },
+            dispose: async () => {
+              closed = true
+            },
+            killImmediate: () => {
+              closed = true
+            },
+          } as any
+        },
+      })
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+
+      // Session A primary turn
+      const rA = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "run gate A" }] }],
+        headers: { "x-opencode-session-id": "ses_worker_a", "x-opencode-request-kind": "primary" },
+      } as any)
+      await consumeStream(rA.stream)
+
+      // Session B primary turn
+      const rB = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "run gate B" }] }],
+        headers: { "x-opencode-session-id": "ses_worker_b", "x-opencode-request-kind": "primary" },
+      } as any)
+      await consumeStream(rB.stream)
+
+      // Session A ephemeral compaction turn
+      const rComp = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "summarize" }] }],
+        headers: { "x-opencode-session-id": "ses_worker_a", "x-opencode-request-kind": "compaction" },
+      } as any)
+      await consumeStream(rComp.stream)
+
+      // Non-City turn with omitted session-id header (__default__) must not pass __default__
+      const rDefault = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "plain" }] }],
+        headers: { "x-opencode-request-kind": "primary" },
+      } as any)
+      await consumeStream(rDefault.stream)
+
+      expect(spawned.length).toBe(4)
+
+      expect(spawned[0].sessionId).toBe("ses_worker_a")
+      expect(spawned[0].env?.OPENCODE_SESSION_ID).toBe("ses_worker_a")
+      expect(spawned[0].env?.EXAC_OPENCODE_HEADLESS).toBe("1")
+
+      expect(spawned[1].sessionId).toBe("ses_worker_b")
+      expect(spawned[1].env?.OPENCODE_SESSION_ID).toBe("ses_worker_b")
+      expect(spawned[1].env?.EXAC_OPENCODE_HEADLESS).toBe("1")
+
+      expect(spawned[2].sessionId).toBe("ses_worker_a")
+      expect(spawned[2].env?.OPENCODE_SESSION_ID).toBe("ses_worker_a")
+      expect(spawned[2].env?.EXAC_OPENCODE_HEADLESS).toBe("1")
+
+      expect(spawned[3].sessionId).toBeUndefined()
+      const defaultSpawnOpts = buildAgySpawnOptions(spawned[3], "darwin")
+      expect((defaultSpawnOpts.env as Record<string, string | undefined>).OPENCODE_SESSION_ID).toBeUndefined()
+
+      await bridge.disposeAll()
+    } finally {
+      if (prevParentSid === undefined) delete process.env.OPENCODE_SESSION_ID
+      else process.env.OPENCODE_SESSION_ID = prevParentSid
+      if (prevHeadless === undefined) delete process.env.EXAC_OPENCODE_HEADLESS
+      else process.env.EXAC_OPENCODE_HEADLESS = prevHeadless
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 })

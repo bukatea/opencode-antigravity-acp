@@ -18,7 +18,9 @@ const EXTRA_DIR_KEYS = [
 
 // Safe host-level agy/proxy/TLS keys preserved when absent from sessionEnv.
 // Never copies server-only credentials (CLAUDE_CODE_OAUTH_TOKEN, CLIPROXY_API_KEY,
-// OPENAI_API_KEY, OPENCODE_SERVER_PASSWORD, etc.).
+// OPENAI_API_KEY, OPENCODE_SERVER_PASSWORD, etc.) or OPENCODE_SESSION_ID (which
+// is always stamped explicitly per OpenCode session so a parent process's session
+// ID never leaks into unrelated sessions).
 const SAFE_HOST_ENV_KEYS = [
   "AGY_BIN",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
@@ -211,17 +213,31 @@ export function resolveSessionEnv(
  * Builds the base environment for spawning `agy acp` in a session with a
  * resolved per-session tool environment. Starts strictly from `sessionEnv` so
  * server-only credentials never leak into the ACP process, while preserving
- * safe host-level agy/proxy/TLS settings when absent.
+ * safe host-level agy/proxy/TLS settings and `EXAC_OPENCODE_HEADLESS=1` when
+ * absent. `OPENCODE_SESSION_ID` is never copied from `hostEnv`; when a real
+ * OpenCode `sessionID` is provided it is explicitly stamped for this session
+ * (matching what OpenCode sets for its native bash tool so Exac gates can
+ * verify the calling session's model), and otherwise scrubbed.
  */
 export function buildSessionSpawnEnv(
   sessionEnv: Readonly<Record<string, string>>,
   hostEnv: NodeJS.ProcessEnv = process.env,
+  sessionID?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...sessionEnv }
   for (const key of SAFE_HOST_ENV_KEYS) {
     if (env[key] === undefined && hostEnv[key] !== undefined) {
       env[key] = hostEnv[key]
     }
+  }
+  if (env.EXAC_OPENCODE_HEADLESS === undefined && hostEnv.EXAC_OPENCODE_HEADLESS === "1") {
+    env.EXAC_OPENCODE_HEADLESS = "1"
+  }
+  const trimmedSessionId = sessionID?.trim()
+  if (trimmedSessionId && trimmedSessionId !== "__default__") {
+    env.OPENCODE_SESSION_ID = trimmedSessionId
+  } else {
+    delete env.OPENCODE_SESSION_ID
   }
   return env
 }
