@@ -44,6 +44,7 @@ import {
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
+import { hostSessionMeta } from "./host-agent.js"
 import { readAcpPreamble } from "./preamble.js"
 import {
   elicitationToQuestions,
@@ -108,7 +109,9 @@ const NATIVE_SHADOWED_TOOLS = new Set([
 ])
 
 export interface SessionContextSnapshot {
+  /** OpenCode's system prompt; sent to agy only in host mode. */
   readonly systemText: string
+  readonly systemSignature: string
   readonly agent: string
   readonly toolSignature: string
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
@@ -605,7 +608,9 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
+  // agy fixes the system prompt at session/new too, so a changed host-mode
+  // system prompt refreshes the session the same way a changed tool set does.
+  return `code:${snap.toolSignature}:${snap.systemSignature}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -668,6 +673,8 @@ export class SessionBridgeManager {
     options?: SessionEnvResolveOptions,
   ) => ResolvedSessionEnv | undefined
   private readonly defaultCodeModeEnabled: boolean
+  /** `hostAgent` option: agy runs the `opencode-host` agent with OpenCode's prompt and tools only. */
+  readonly hostAgent: boolean
   private readonly defaultAuthMethod?: AcpAuthMethodId
   private readonly defaultAgyBin?: string
   private readonly defaultAgyHome?: string
@@ -694,6 +701,7 @@ export class SessionBridgeManager {
         options?: SessionEnvResolveOptions,
       ) => ResolvedSessionEnv | undefined
       readonly defaultCodeModeEnabled?: boolean
+      readonly hostAgent?: boolean
       readonly defaultAuthMethod?: AcpAuthMethodId
       readonly defaultAgyBin?: string
       readonly defaultAgyHome?: string
@@ -773,7 +781,10 @@ export class SessionBridgeManager {
         }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.resolveSessionEnvFn = options?.resolveSessionEnv ?? resolveSessionEnv
-    this.defaultCodeModeEnabled = options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options)
+    this.hostAgent = options?.hostAgent ?? ctx.options?.hostAgent === true
+    // Host mode needs the OpenCode tool relay: agy has no tools of its own.
+    this.defaultCodeModeEnabled =
+      this.hostAgent || (options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options))
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -1039,11 +1050,16 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    // Host mode has no agy built-in tools, so OpenCode's read/edit/bash/question
+    // tools are offered too; otherwise agy's native equivalents shadow them.
     const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false)
+      ? buildDescriptors(input.tools, this.hostAgent)
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
+      systemSignature: input.systemText
+        ? createHash("sha256").update(input.systemText).digest("hex").slice(0, 16)
+        : "",
       agent: input.agent,
       toolSignature,
       tools: input.tools,
@@ -1115,6 +1131,7 @@ export class SessionBridgeManager {
         cwd: this.defaultCwd,
         autoCompactOverride,
         dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
+        hostAgent: this.hostAgent,
         onUpdate: (updateSid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update, updateSid)
         },
@@ -1286,6 +1303,8 @@ export class SessionBridgeManager {
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
+    // Host mode always keeps the relay: without it agy would have no tools at all.
+    if (this.hostAgent) return this.getState(sessionID)
     s.codeModeEnabled = codeModeEnabled
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
@@ -2140,6 +2159,12 @@ export class SessionBridgeManager {
     return { text, signature }
   }
 
+  /** Host mode: OpenCode's system prompt and eager OpenCode tools for session/new and session/resume. */
+  private sessionMeta(s: BridgeSession): Record<string, unknown> | undefined {
+    if (!this.hostAgent) return undefined
+    return hostSessionMeta(s.contextSnapshot?.systemText ?? "")
+  }
+
   private async ensureAcpSession(
     s: BridgeSession,
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
@@ -2208,7 +2233,7 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+            const res = await proc.newSession({ cwd: s.cwd, mcpServers, meta: this.sessionMeta(s) })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
@@ -2344,6 +2369,7 @@ export class SessionBridgeManager {
           autoCompactOverride,
           extraDirs: resolvedEnv?.extraDirs,
           dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
+          hostAgent: this.hostAgent,
           onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
@@ -2396,6 +2422,7 @@ export class SessionBridgeManager {
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
+              meta: this.sessionMeta(s),
             })
             // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
             if (res && typeof res === "object" && !Array.isArray(res)) {
@@ -2415,6 +2442,7 @@ export class SessionBridgeManager {
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
+            meta: this.sessionMeta(s),
           })
         }
 
@@ -3585,6 +3613,7 @@ export class SessionBridgeManager {
               sessionId: openCodeSessionId,
               extraDirs: resolvedEnv?.extraDirs,
               dangerouslySkipPermissions: false,
+              hostAgent: this.hostAgent,
               onPermissionRequest: async () => ({ outcome: "cancelled" }),
               onElicitation: async () => ({ action: "decline" }),
               onUpdate: (_sid, update) => {
@@ -4136,7 +4165,11 @@ export class SessionBridgeManager {
             ? compactionFingerprint
             : undefined
         const previousCompactionFingerprint = s.lastCompactionFingerprint
-        const sessionInstructions = await bridge.loadSessionInstructions(s.sessionID)
+        // Host mode sends OpenCode's whole system prompt, which already carries
+        // the session instruction entries, so they are not added to the prompt.
+        const sessionInstructions = bridge.hostAgent
+          ? undefined
+          : await bridge.loadSessionInstructions(s.sessionID)
         options.abortSignal?.throwIfAborted()
         const trailingRun = inspectTrailingUserRun(options.prompt)
         const alreadyDelivered =
@@ -4240,7 +4273,8 @@ export class SessionBridgeManager {
             consumedPreambleSessionId = acpSessionId
             turn.preambleSessionId = acpSessionId
             s.pendingPreambleSessionId = undefined
-            const preamble = bridge.readPreamble(s.sessionID, s.cwd)
+            // Host mode: OpenCode's system prompt replaces the preamble.
+            const preamble = bridge.hostAgent ? undefined : bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
           const sendPrompt = async () => {

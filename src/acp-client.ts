@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import { ensureHostAgentFile, HOST_AGENT_NAME } from "./host-agent.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -402,6 +403,8 @@ export interface AcpProcessOptions {
   /** Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value injected when absent from the spawn environment. */
   readonly autoCompactOverride?: string
   readonly includeDefaultCustomizations?: boolean
+  /** Run the `opencode-host` agent: no Antigravity prompt sections or built-in tools. */
+  readonly hostAgent?: boolean
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -616,6 +619,21 @@ export function buildAgySpawnOptions(
   }
 }
 
+/**
+ * The gemini directory `agy` will actually use: the explicit `--gemini-dir`
+ * when one is passed, else `<child HOME>/.gemini`.
+ */
+export function resolveEffectiveGeminiDir(
+  options: AcpProcessOptions,
+  spawnEnv: Readonly<Record<string, string | undefined>>,
+  source: Readonly<Record<string, string | undefined>> = options.env ?? process.env,
+): string {
+  const explicit = resolveAgyGeminiDir(source, options.homeDir)
+  if (explicit) return explicit
+  const home = spawnEnv.HOME?.trim() || options.homeDir?.trim() || os.homedir()
+  return path.join(home, ".gemini")
+}
+
 export function buildAgySpawnArgs(
   options: AcpProcessOptions,
   source: Readonly<Record<string, string | undefined>> = options.env ?? process.env,
@@ -630,6 +648,9 @@ export function buildAgySpawnArgs(
   }
   if (options.dangerouslySkipPermissions) {
     args.push("--dangerously-skip-permissions")
+  }
+  if (options.hostAgent) {
+    args.push("--agent", HOST_AGENT_NAME)
   }
   for (const dir of options.extraDirs ?? []) {
     if (dir) args.push("--add-dir", dir)
@@ -653,10 +674,14 @@ export class AcpProcess {
     const args = buildAgySpawnArgs(options)
     const binary = options.binaryPath ?? resolveAgyBinary((options.env ?? process.env) as NodeJS.ProcessEnv)
     this.binary = binary
+    const spawnOptions = buildAgySpawnOptions(options)
+    if (options.hostAgent) {
+      ensureHostAgentFile(resolveEffectiveGeminiDir(options, spawnOptions.env ?? {}))
+    }
     this.proc = spawn(
       binary,
       args,
-      buildAgySpawnOptions(options),
+      spawnOptions,
     ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
@@ -1012,11 +1037,13 @@ export class AcpProcess {
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly meta?: Record<string, unknown>
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
+    if (params.meta) payload._meta = params.meta
     return this.request("session/new", payload, 30_000)
   }
 
@@ -1024,12 +1051,14 @@ export class AcpProcess {
     readonly sessionId: string
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly meta?: Record<string, unknown>
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
+    if (params.meta) payload._meta = params.meta
     return this.request("session/resume", payload, 20_000)
   }
 

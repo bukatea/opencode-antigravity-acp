@@ -110,6 +110,22 @@ After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if al
 
 ---
 
+## Host mode: OpenCode's prompt and tools only
+
+Set the `hostAgent` plugin option to run `agy` as a model host for OpenCode:
+
+```jsonc
+{ "package": "opencode-antigravity-acp", "options": { "hostAgent": true, "includeDefaultCustomizations": false } }
+```
+
+The plugin then:
+
+- writes the custom agent `opencode-host` to `<gemini dir>/config/agents/opencode-host.md` and starts `agy acp --agent opencode-host`. The agent sets `excludeDefaultComponents: true`, `tools: []` and `inheritCustomizations: false`, so none of Antigravity's prompt sections ("You are Antigravity…", sandbox, artifacts, skills, slash commands), built-in tools (`run_command`, `edit_file`, `invoke_subagent`, swarm, `ask_question`, `search_web`, …), skills, rules or MCP servers are loaded ([custom agents](https://antigravity.google/docs/subagents));
+- sends OpenCode's full system prompt (including session instructions such as a City role prompt) through `session/new` / `session/resume` `_meta.antigravity.systemPrompt.append`. A changed system prompt starts a fresh `agy` session with the plain-text history handoff;
+- always attaches the `oc` MCP relay with every OpenCode tool, loaded eagerly (`_meta.antigravity.forceAllToolsEager`), so the model sees OpenCode's own `read`, `edit`, `shell`, `subagent`/`task`, `question` and plugin tools. Calls run in OpenCode, under OpenCode's permissions, plugins and hooks, and `subagent`/`task` routes to any OpenCode agent and model. The Code Mode toggle cannot turn the relay off.
+
+`agy` still keeps three core tools that an empty agent cannot remove: `manage_task`, `list_resources` and `read_resource`. The preamble file is not used in host mode.
+
 ## Default tool bridge
 
 New sessions start in Code Mode. To start them in Pure ACP instead, set the `codeMode` plugin option:

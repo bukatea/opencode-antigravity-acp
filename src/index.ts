@@ -139,8 +139,16 @@ export default Plugin.define({
         Effect.sync(() => {
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
+            // Host mode: OpenCode's system prompt goes to agy through session/new
+            // `_meta` (agy's own prompt sections are removed). Otherwise none is sent.
+            const systemText = bridge.hostAgent
+              ? input.system
+                  .map((part) => (typeof part?.text === "string" ? part.text : ""))
+                  .filter((text) => text.trim().length > 0)
+                  .join("\n\n")
+              : ""
             bridge.updateContextSnapshot(input.sessionID, {
-              systemText: "",
+              systemText,
               agent: input.agent,
               tools: input.tools,
             })
