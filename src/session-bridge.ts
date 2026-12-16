@@ -246,6 +246,13 @@ interface BridgeSession {
    * the same live proc. Never rejects; cleared on settle.
    */
   settlingPrompt?: Promise<void>
+  /**
+   * When `yieldTurnForSteer` yields without cancelling `agy acp`, holds the
+   * in-flight `settlingPrompt` so the follow-up `doStream` sends a concurrent
+   * `session/prompt` (triggering `agy acp`'s native non-destructive steer via
+   * `Lease.Steer` without killing background tasks or subagents).
+   */
+  steeredPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   lastContextUsed?: number
@@ -1108,9 +1115,22 @@ export class SessionBridgeManager {
     if (!this.canRetire(s)) return
     if (s.settlingPrompt && s.proc) {
       // Cancellation and steering can end the stream before the prompt settles.
-      // If no follow-up arrives, apply the same bounded recovery as doStream.
+      // If no follow-up arrives after a non-cancelling steer, cancel after a short
+      // grace window; otherwise apply the same bounded wedged-proc recovery as doStream.
       const proc = s.proc
       const settling = s.settlingPrompt
+      const isAbandonedSteer = s.steeredPrompt === settling
+      let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined
+      if (isAbandonedSteer && s.acpSessionId) {
+        const sid = s.acpSessionId
+        cancelGraceTimer = setTimeout(() => {
+          if (s.proc === proc && s.settlingPrompt === settling && s.steeredPrompt === settling && this.canRetire(s)) {
+            s.steeredPrompt = undefined
+            if (!proc.isClosed) proc.notifyCancel(sid)
+          }
+        }, 5_000)
+        cancelGraceTimer.unref?.()
+      }
       const timer = setTimeout(() => {
         if (s.proc === proc && s.settlingPrompt === settling && this.canRetire(s)) {
           void this.retireProcess(s, proc, "wedged")
@@ -1118,6 +1138,7 @@ export class SessionBridgeManager {
       }, SETTLING_PROMPT_TIMEOUT_MS)
       timer.unref?.()
       void settling.then(() => {
+        if (cancelGraceTimer) clearTimeout(cancelGraceTimer)
         clearTimeout(timer)
         if (s.proc === proc && !s.settlingPrompt) this.trackIdle(s)
       })
@@ -1142,6 +1163,7 @@ export class SessionBridgeManager {
     if (reason === "wedged") {
       s.acpSessionId = undefined
       s.settlingPrompt = undefined
+      s.steeredPrompt = undefined
       s.awaitingSteerTurn = undefined
       s.lastError = "Previous Antigravity prompt did not settle in time; a fresh session is required."
     }
@@ -1466,6 +1488,12 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s || s.activeTurn) return
     s.awaitingSteerTurn = undefined
+    if (s.steeredPrompt && s.steeredPrompt === s.settlingPrompt) {
+      s.steeredPrompt = undefined
+      if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+        s.proc.notifyCancel(s.acpSessionId)
+      }
+    }
   }
 
   handleInboxCancelled(sessionID: string, inboxID: string): void {
@@ -1578,8 +1606,12 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
 
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      s.proc.notifyCancel(s.acpSessionId)
+    // Do NOT send `session/cancel` (`notifyCancel`) here: `agy acp` treats
+    // `session/cancel` as a hard user force-cancellation that kills all running
+    // background tasks and subagents. Instead, `agy acp` natively steers a
+    // running turn when the follow-up `session/prompt` arrives (`Lease.Steer`).
+    if (s.settlingPrompt) {
+      s.steeredPrompt = s.settlingPrompt
     }
 
     this.closeOpenBlocks(turn)
@@ -1625,6 +1657,7 @@ export class SessionBridgeManager {
       s.pendingSteerInboxIds?.clear()
       s.awaitingSteerTurn = undefined
     }
+    s.steeredPrompt = undefined
     if (!turn || turn.interrupted) return
     turn.interrupted = true
     this.clearSteerCheckTimer(turn)
@@ -3830,7 +3863,13 @@ export class SessionBridgeManager {
         const settling = s.settlingPrompt
         const settlingProc = s.proc
         const settlingGeneration = s.startGeneration
-        if (settling) {
+        const steeredPrior = Boolean(settling && s.steeredPrompt === settling)
+        if (steeredPrior) {
+          // Native `agy acp` steering: keep the prior prompt running (preserving
+          // background tasks & subagents) and deliver the follow-up `session/prompt`
+          // concurrently so `agy acp` supersedes the prior turn via `Lease.Steer`.
+          s.steeredPrompt = undefined
+        } else if (settling) {
           let settleTimer: ReturnType<typeof setTimeout> | undefined
           const hung = await Promise.race([
             settling.then(
@@ -4137,16 +4176,45 @@ export class SessionBridgeManager {
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
-          const pending = proc.prompt(acpSessionId, promptBlocks)
+          const sendPrompt = async () => {
+            try {
+              return await proc.prompt(acpSessionId, promptBlocks)
+            } catch (firstErr) {
+              const msg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+              // If the prior steered turn was blocked waiting on a permission or
+              // question dialog, `agy acp` rejects concurrent prompt with an explicit
+              // prompt to cancel first; fall back to notifyCancel + single retry.
+              if (steeredPrior && /waiting for a permission or question answer/i.test(msg) && !proc.isClosed) {
+                proc.notifyCancel(acpSessionId)
+                if (settling) {
+                  let t: ReturnType<typeof setTimeout> | undefined
+                  await Promise.race([
+                    settling.then(() => {}, () => {}),
+                    new Promise<void>((r) => {
+                      t = setTimeout(r, SETTLING_PROMPT_TIMEOUT_MS)
+                    }),
+                  ])
+                  if (t) clearTimeout(t)
+                }
+                if (!proc.isClosed && s.activeTurn === turn && !turn.interrupted && !turn.steered) {
+                  return await proc.prompt(acpSessionId, promptBlocks)
+                }
+              }
+              throw firstErr
+            }
+          }
+          const pending = sendPrompt()
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
           // on the same live proc. Never rejects; clears itself on settle.
           const tracked: Promise<void> = pending.then(
             () => {
               if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+              if (s.steeredPrompt === tracked) s.steeredPrompt = undefined
             },
             () => {
               if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+              if (s.steeredPrompt === tracked) s.steeredPrompt = undefined
             },
           )
           s.settlingPrompt = tracked

@@ -4076,6 +4076,8 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
               resolvePrompt1 = resolve
             })
           }
+          // Real `agy acp` supersedes Prompt 1 cleanly on concurrent `session/prompt` (Lease.Steer).
+          resolvePrompt1?.({ stopReason: "end_turn" })
           capturedOnUpdate?.(sid, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "Got your steer!" },
@@ -4108,10 +4110,11 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     bridge.recordPromptHook("ses-steer-1", "msg-queued", "queue")
     expect(cancels).toBe(0)
 
-    // A genuine mid-turn steer yields immediately while streaming.
+    // A genuine mid-turn steer yields immediately while streaming WITHOUT sending session/cancel
+    // (preserving background tasks & subagents; the follow-up session/prompt steers natively).
     bridge.recordPromptHook("ses-steer-1", "msg-steer-2", "steer")
     const parts1 = await readAllParts(res1.stream)
-    expect(cancels).toBe(1)
+    expect(cancels).toBe(0)
     expect(parts1.some((p) => p.type === "error")).toBe(false)
     expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
       unified: "stop",
@@ -4202,7 +4205,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       rawOutput: "file contents",
     })
     const parts = await readAllParts(res.stream)
-    expect(cancels).toBe(1)
+    expect(cancels).toBe(0)
     expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "tc-1")).toBe(true)
     expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
       unified: "stop",
@@ -4239,6 +4242,10 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
         },
         prompt: async (sid: string) => {
           promptCalls++
+          // Real `agy acp` supersedes the prior prompt cleanly on concurrent `session/prompt`.
+          while (pendingResolvers.length > 0) {
+            pendingResolvers.shift()?.({ stopReason: "end_turn" })
+          }
           if (promptCalls <= 2) {
             opts.onUpdate?.(sid, {
               sessionUpdate: "agent_message_chunk",
@@ -4296,7 +4303,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       unified: "stop",
       raw: "steered",
     })
-    expect(cancels).toBe(2)
+    expect(cancels).toBe(0)
 
     // Turn 3 runs for steer #2 and completes normally without spurious yields.
     bridge.handleInboxSettled(sid, "msg-steer-2")
@@ -4957,7 +4964,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
       rawOutput: "job done",
     })
     const parts = await readAllParts(res.stream)
-    expect(cancels).toBe(1)
+    expect(cancels).toBe(0)
     expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "steered" })
     expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "bg-shell-1" && p.isError === false)).toBe(true)
     await bridge.disposeAll()
@@ -5280,9 +5287,10 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     await waitFor(() => promptCalls === 1)
     bridge.recordPromptHook(sid, "msg-steer-a", "steer")
     await readAllParts(res1.stream)
-    expect(cancels).toBe(1)
-    // User switches to a non-ACP model (clears awaitingSteerTurn) or cancels inbox steer
+    expect(cancels).toBe(0)
+    // User switches to a non-ACP model (clears awaitingSteerTurn) or cancels inbox steer -> cancels abandoned steered turn
     bridge.clearAwaitingSteer(sid)
+    expect(cancels).toBe(1)
     // Later, genuinely idle prompt with delivery="steer" must NOT self-cancel!
     bridge.recordPromptHook(sid, "msg-fresh-idle", "steer")
     const res2 = await lm.doStream({
@@ -5504,10 +5512,11 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
       headers: { "x-opencode-session-id": sid },
     } as any)
     await waitFor(() => (bridge as any).getOrCreateSession(sid).activeTurn?.activeNativeTools.size === 0)
-    // Steer arriving while waiting on the background task must yield IMMEDIATELY (not deadlock!)
+    // Steer arriving while waiting on the background task must yield IMMEDIATELY without cancelling agy
+    // (preserving the background task so the follow-up session/prompt steers natively via Lease.Steer!)
     bridge.recordPromptHook(sid, "msg-steer-bg", "steer")
     const parts = await readAllParts(res1.stream)
-    expect(cancels).toBe(1)
+    expect(cancels).toBe(0)
     const toolResults = parts.filter((p) => p.type === "tool-result" && p.toolCallId === "tc-bg-1")
     expect(toolResults.length).toBe(1)
     expect(toolResults[0].result).toEqual({
