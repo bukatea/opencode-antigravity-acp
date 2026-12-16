@@ -19,6 +19,25 @@ export const API_ERROR_ABORT_PATTERN =
  */
 export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\s*)?API error \(attempt \d+\):/i
 
+/**
+ * agy acp (seen on 1.5.32) reports an exhausted account quota only as one
+ * `agent_message_chunk` banner followed by `stopReason: "end_turn"`, with no
+ * JSON-RPC error and no structured field:
+ * `\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n`
+ * Match only that whole single-line banner, never prose that merely quotes it.
+ */
+export const QUOTA_BANNER_PATTERN = /^\s*⚠\s*Individual quota reached\.[^\n]*\s*$/
+
+const QUOTA_BANNER_RESET = /\bResets in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\./
+
+/** The reset a quota banner states ("Resets in 118h6m9s."), in ms, or undefined when it states none. */
+export function quotaBannerResetMs(text: string): number | undefined {
+  const m = QUOTA_BANNER_RESET.exec(text)
+  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return undefined
+  const ms = ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000
+  return ms > 0 ? ms : undefined
+}
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",

@@ -32,12 +32,14 @@ import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  QUOTA_BANNER_PATTERN,
   STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
+  quotaBannerResetMs,
   inspectTrailingUserRun,
   isSyntheticRestartAfterError,
   trailingSystemUpdates,
@@ -374,6 +376,9 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/** A stated quota reset is trusted up to 7 days; a longer one is clamped there. */
+const MAX_STATED_RESET_MS = 7 * 24 * 60 * 60 * 1000
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -3147,9 +3152,10 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (STREAMED_API_ERROR_PATTERN.test(text)) {
+      const quotaBanner = QUOTA_BANNER_PATTERN.test(text)
+      if (quotaBanner || STREAMED_API_ERROR_PATTERN.test(text)) {
         turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
+        if (!quotaBanner && isGlobalBreakerError(text)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
           const rec = this.tripCircuitBreaker(text, "global")
           s.lastError = rec.reason
@@ -3188,12 +3194,23 @@ export class SessionBridgeManager {
             s.proc.notifyCancel(s.acpSessionId)
           }
 
+          // The local breaker stays short so a refilled quota is seen at once, but the error carries the
+          // reset agy states. OpenCode keeps only the message of a plugin error, so "Resets at <ISO>" in it is
+          // what the City's session ledger and exaskill.model-fallback read to cool the combo until then.
+          const statedMs = quotaBanner ? quotaBannerResetMs(text) : undefined
+          const resetMs = statedMs === undefined ? undefined : Math.min(statedMs, MAX_STATED_RESET_MS)
+          const detail = resetMs === undefined ? "cooldown 60s" : "account quota"
+          const resetsAt = resetMs === undefined ? "" : ` Resets at ${new Date(Date.now() + resetMs).toISOString()}.`
           this.finishTurnWithError(
             s,
             turn,
             new AntigravityQuotaError(
-              `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${text.trim()}`,
-              { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
+              `Antigravity ACP quota limit reached (${bucket} pool; ${detail}): ${text.trim()}${resetsAt}`,
+              {
+                bucket,
+                retryAfterMs: resetMs ?? Math.max(1000, rec.until - Date.now()),
+                code: "quota_cooldown",
+              },
             ),
           )
         }

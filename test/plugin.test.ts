@@ -19,6 +19,8 @@ import {
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  QUOTA_BANNER_PATTERN,
+  quotaBannerResetMs,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
@@ -4037,6 +4039,103 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(bannerErr?.error?.name).toBe("AntigravityQuotaError")
     expect(bannerErr?.error?.code).toBe("quota_cooldown")
     expect(bridge.getState("ses-banner-1").cooldownUntil).toBeGreaterThan(Date.now())
+    await bridge.disposeAll()
+  })
+
+  // agy acp 1.5.32 sends exactly this chunk, then `stopReason: "end_turn"`, when the account quota is spent
+  // (probe on 2026-12-16). Before the fix it became an ordinary successful turn whose only text was the banner.
+  const QUOTA_BANNER =
+    "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n"
+
+  function bannerProc(chunks: string[]) {
+    return (opts: any) => {
+      const onUpdate = opts.onUpdate
+      const state = { closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-quota-banner" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (sid: string) => {
+          for (const text of chunks) {
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+          }
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      } as any
+    }
+  }
+
+  test("quota banner parses the stated reset", () => {
+    expect(QUOTA_BANNER_PATTERN.test(QUOTA_BANNER)).toBe(true)
+    expect(quotaBannerResetMs(QUOTA_BANNER)).toBe(((118 * 60 + 6) * 60 + 9) * 1000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 45m.")).toBe(45 * 60 * 1000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Please upgrade.")).toBeUndefined()
+    expect(QUOTA_BANNER_PATTERN.test("The error said ⚠ Individual quota reached. Resets in 1h.")).toBe(false)
+    expect(QUOTA_BANNER_PATTERN.test("⚠ Individual quota reached. Resets in 1h.\nThen I kept working.")).toBe(false)
+  })
+
+  test("agy quota banner ends the turn with a typed quota error carrying the stated reset", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: bannerProc([QUOTA_BANNER]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const before = Date.now()
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": "ses-quota-banner", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    const err = parts.find((p) => p.type === "error") as any
+    const stated = ((118 * 60 + 6) * 60 + 9) * 1000
+    expect(err?.error?.name).toBe("AntigravityQuotaError")
+    expect(err?.error?.statusCode).toBe(429)
+    expect(err?.error?.code).toBe("quota_cooldown")
+    expect(err?.error?.retryAfterMs).toBe(stated)
+    expect(err?.error?.message).toContain("Antigravity ACP quota limit reached (gemini pool; account quota)")
+    expect(err?.error?.message).toContain("Individual quota reached")
+    expect(err?.error?.message).not.toMatch(/cooldown \d+s/)
+    // OpenCode keeps only the message of a plugin error: the reset must be readable from it alone.
+    const iso = /Resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\./.exec(err?.error?.message)?.[1]
+    expect(iso).toBeDefined()
+    const at = Date.parse(iso!)
+    expect(at).toBeGreaterThanOrEqual(before + stated)
+    expect(at).toBeLessThanOrEqual(Date.now() + stated)
+    // The banner is not streamed as assistant text and the turn is not a clean end_turn.
+    expect(parts.some((p) => p.type === "text-delta")).toBe(false)
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).not.toBe("end_turn")
+    // The local breaker stays short, so a refilled quota is noticed on the next turn after a minute.
+    const until = bridge.getState("ses-quota-banner").cooldownUntil!
+    expect(until).toBeGreaterThan(Date.now())
+    expect(until).toBeLessThanOrEqual(Date.now() + 60_000)
+    await bridge.disposeAll()
+  })
+
+  test("a reply that quotes the quota banner inside prose stays an ordinary turn", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: bannerProc(["When agy prints `⚠ Individual quota reached. Resets in 1h.` the plugin raises an error."]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "explain" }] }],
+      headers: { "x-opencode-session-id": "ses-quota-prose", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-quota-prose").cooldownUntil).toBeNull()
     await bridge.disposeAll()
   })
 
