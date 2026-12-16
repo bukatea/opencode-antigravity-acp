@@ -680,12 +680,11 @@ export class SessionBridgeManager {
     this.defaultIncludeDefaultCustomizations =
       options?.defaultIncludeDefaultCustomizations ?? envIncludeCustom ?? optIncludeCustom
     const envSkip = process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS?.trim().toLowerCase()
-    const envSkipPermissions =
-      envSkip === "false" || envSkip === "off" || envSkip === "0"
-        ? false
-        : envSkip === "true" || envSkip === "on" || envSkip === "1"
-          ? true
-          : undefined
+    const envSkipPermissions = !envSkip
+      ? undefined
+      : envSkip === "true" || envSkip === "on" || envSkip === "1"
+        ? true
+        : false
     const optSkipPermissions =
       typeof ctx.options?.dangerouslySkipPermissions === "boolean"
         ? ctx.options.dangerouslySkipPermissions
@@ -710,8 +709,7 @@ export class SessionBridgeManager {
           homeDir: opts.homeDir ?? this.defaultAgyHome,
           includeDefaultCustomizations:
             opts.includeDefaultCustomizations ?? this.defaultIncludeDefaultCustomizations,
-          dangerouslySkipPermissions:
-            opts.dangerouslySkipPermissions ?? this.defaultDangerouslySkipPermissions,
+          dangerouslySkipPermissions: opts.dangerouslySkipPermissions === true,
         }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.resolveSessionEnvFn = options?.resolveSessionEnv ?? resolveSessionEnv

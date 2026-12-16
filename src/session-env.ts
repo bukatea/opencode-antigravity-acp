@@ -26,7 +26,6 @@ const SAFE_HOST_ENV_KEYS = [
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "ANTIGRAVITY_ACP_AUTH_METHOD",
   "ANTIGRAVITY_ACP_CODE_MODE",
-  "ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS",
   "ANTIGRAVITY_ACP_HOME",
   "ANTIGRAVITY_ACP_INCLUDE_DEFAULT_CUSTOMIZATIONS",
   "HTTP_PROXY",
@@ -226,6 +225,7 @@ export function buildSessionSpawnEnv(
   sessionID?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...sessionEnv }
+  delete env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
   for (const key of SAFE_HOST_ENV_KEYS) {
     if (env[key] === undefined && hostEnv[key] !== undefined) {
       env[key] = hostEnv[key]

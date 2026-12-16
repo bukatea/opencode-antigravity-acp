@@ -987,13 +987,26 @@ describe("OPENCODE_SESSION_ID and EXAC_OPENCODE_HEADLESS propagation", () => {
         "--dangerously-skip-permissions",
       )
 
-      // Host env allowlist preserves ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
-      const preserved = buildSessionSpawnEnv(
-        { GC_AGENT: "steward" },
+      // ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS must never leak into child spawn envs
+      const sessionSpawnEnv = buildSessionSpawnEnv(
+        { GC_AGENT: "steward", ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" },
         { ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" },
         "ses_steward",
       )
-      expect(preserved.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS).toBe("1")
+      expect(sessionSpawnEnv.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined()
+
+      const posixAgyEnv = buildAgySpawnEnv(
+        { PATH: "/usr/bin", ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" },
+        "darwin",
+      )
+      expect(posixAgyEnv.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined()
+
+      const winAgyEnv = buildAgySpawnEnv(
+        { PATH: "C:\\Windows", antigravity_acp_dangerously_skip_permissions: "1" },
+        "win32",
+      )
+      expect(winAgyEnv.antigravity_acp_dangerously_skip_permissions).toBeUndefined()
+      expect(winAgyEnv.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined()
 
       const runBridge = async (pluginOptions?: Record<string, unknown>) => {
         const spawned: AcpProcessOptions[] = []
@@ -1091,6 +1104,16 @@ describe("OPENCODE_SESSION_ID and EXAC_OPENCODE_HEADLESS propagation", () => {
       process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1"
       const envOnSpawns = await runBridge({ dangerouslySkipPermissions: false })
       expect(envOnSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([true, true, false])
+
+      // Unrecognized non-empty env values fail closed (never fall through to option: true)
+      process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "yes"
+      const envUnknownSpawns = await runBridge({ dangerouslySkipPermissions: true })
+      expect(envUnknownSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([false, false, false])
+
+      // Blank/whitespace env delegates to plugin option
+      process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "   "
+      const envBlankSpawns = await runBridge({ dangerouslySkipPermissions: true })
+      expect(envBlankSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([true, true, false])
     } finally {
       if (prevEnv === undefined) delete process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
       else process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = prevEnv

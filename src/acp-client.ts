@@ -507,6 +507,8 @@ export function resolveAgyGeminiDir(
  * Ambient `OPENCODE_SESSION_ID` is always scrubbed so a parent process's session
  * ID never leaks into an unrelated ACP child; when a real `sessionId` is passed,
  * `OPENCODE_SESSION_ID` is stamped explicitly for that session.
+ * `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS` is always scrubbed so child
+ * tool shells (including nested `opencode` runs) never inherit skip-permissions.
  * On Windows the match is case-insensitive (env vars are case-insensitive
  * there); exact match everywhere else.
  */
@@ -520,10 +522,14 @@ export function buildAgySpawnEnv(
   const env: Record<string, string | undefined> = { ...source }
   if (platform === "win32") {
     for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === "opencode_session_id") delete env[key]
+      const lower = key.toLowerCase()
+      if (lower === "opencode_session_id" || lower === "antigravity_acp_dangerously_skip_permissions") {
+        delete env[key]
+      }
     }
   } else {
     delete env.OPENCODE_SESSION_ID
+    delete env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
   }
   const trimmedSessionId = sessionId?.trim()
   if (trimmedSessionId && trimmedSessionId !== "__default__") {
