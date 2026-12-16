@@ -4141,6 +4141,146 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     await bridge.disposeAll()
   })
 
+  // Regression: a steer or interrupt landing before agy's first reply event
+  // resent the earlier user message with the new one, so the model answered
+  // it twice (seen live as `items=1` then `items=3` a few seconds apart).
+  const makeSilentFirstPromptProc = (record: { prompts: any[]; cancels: number }, rejectFirst = false) => {
+    let resolvePrompt1: ((res: any) => void) | undefined
+    let onUpdate: ((sid: string, u: any) => void) | undefined
+    return (opts: any) => {
+      onUpdate = opts.onUpdate
+      const state = { closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-silent-1" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {
+          record.cancels++
+          resolvePrompt1?.({ stopReason: "cancelled" })
+        },
+        cancel: async () => {
+          record.cancels++
+          resolvePrompt1?.({ stopReason: "cancelled" })
+          return true
+        },
+        prompt: async (sid: string, blocks: any[]) => {
+          record.prompts.push(blocks)
+          if (record.prompts.length === 1) {
+            if (rejectFirst) throw new Error("Invalid params: prompt rejected")
+            // agy accepted the prompt but has not replied yet (slow first token).
+            return await new Promise((resolve) => {
+              resolvePrompt1 = resolve
+            })
+          }
+          resolvePrompt1?.({ stopReason: "end_turn" })
+          onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      } as any
+    }
+  }
+
+  test("steer before agy's first reply sends only the new message", async () => {
+    const record = { prompts: [] as any[], cancels: 0 }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeSilentFirstPromptProc(record),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "ses-dup-steer", "x-opencode-request-kind": "primary" }
+    bridge.recordPromptHook("ses-dup-steer", "msg-a", "steer")
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "question A" }] }],
+      headers,
+    } as any)
+    bridge.recordPromptHook("ses-dup-steer", "msg-b", "steer")
+    const parts1 = await readAllParts(res1.stream)
+    expect(parts1.find((p) => p.type === "finish")?.finishReason?.raw).toBe("steered")
+
+    // OpenCode skips the empty steered turn, so A and B both trail the history.
+    const res2 = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "question A" }] },
+        { role: "assistant", content: [] },
+        { role: "user", content: [{ type: "text", text: "follow-up B" }] },
+      ],
+      headers,
+    } as any)
+    await readAllParts(res2.stream)
+    expect(record.prompts.length).toBe(2)
+    expect(record.prompts[0]).toEqual([{ type: "text", text: "question A" }])
+    expect(record.prompts[1]).toEqual([{ type: "text", text: "follow-up B" }])
+    await bridge.disposeAll()
+  })
+
+  test("superseding a turn before agy's first reply does not resend the earlier message", async () => {
+    const record = { prompts: [] as any[], cancels: 0 }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeSilentFirstPromptProc(record),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "ses-dup-int", "x-opencode-request-kind": "primary" }
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "question A" }] }],
+      headers,
+    } as any)
+    const drained = readAllParts(res1.stream).catch(() => [])
+    // A new primary request while turn 1 is still active supersedes it.
+    const res2 = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "question A" }] },
+        { role: "user", content: [{ type: "text", text: "follow-up B" }] },
+      ],
+      headers,
+    } as any)
+    await drained
+    await readAllParts(res2.stream)
+    expect(record.cancels).toBeGreaterThan(0)
+    expect(record.prompts.length).toBe(2)
+    expect(record.prompts[1]).toEqual([{ type: "text", text: "follow-up B" }])
+    await bridge.disposeAll()
+  })
+
+  test("a prompt agy rejects is resent in full on the next turn", async () => {
+    const record = { prompts: [] as any[], cancels: 0 }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeSilentFirstPromptProc(record, true),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "ses-dup-reject", "x-opencode-request-kind": "primary" }
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "question A" }] }],
+      headers,
+    } as any)
+    const parts1 = await readAllParts(res1.stream)
+    expect(parts1.some((p) => p.type === "error")).toBe(true)
+    const res2 = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "question A" }] },
+        { role: "user", content: [{ type: "text", text: "follow-up B" }] },
+      ],
+      headers,
+    } as any)
+    await readAllParts(res2.stream)
+    expect(record.prompts.length).toBe(2)
+    expect(record.prompts[1]).toEqual([
+      { type: "text", text: "question A" },
+      { type: "text", text: "\n\n" },
+      { type: "text", text: "follow-up B" },
+    ])
+    await bridge.disposeAll()
+  })
+
   test("mid-turn steer waits for an in-flight native tool to finish then yields at tool boundary", async () => {
     let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
     let resolvePrompt: ((res: any) => void) | undefined
@@ -5179,7 +5319,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     await bridge.disposeAll()
   })
 
-  test("pre-output handleInterrupt with late cancelled prompt settlement does not drop unanswered user prompt on Turn 2", async () => {
+  test("pre-output handleInterrupt with late cancelled prompt settlement does not resend the already-received prompt on Turn 2", async () => {
     let resolvePrompt1: ((res: any) => void) | undefined
     const seenPrompts: any[][] = []
     const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
@@ -5219,7 +5359,8 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     await bridge.handleInterrupt(sid, "Interrupted by user")
     resolvePrompt1?.({ stopReason: "cancelled" })
     await readAllParts(res1.stream).catch(() => [])
-    // Turn 2 sends [U1, U2]: U1 must NOT have been marked delivered by the cancelled Turn 1!
+    // agy stores a user message as soon as `session/prompt` arrives; a later cancel
+    // does not remove it. Turn 2 must send only U2, or the model sees U1 twice.
     await readAllParts(
       (
         await lm.doStream({
@@ -5232,11 +5373,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
       ).stream,
     )
     expect(seenPrompts.length).toBe(2)
-    expect(seenPrompts[1]).toEqual([
-      { type: "text", text: "first unanswered prompt" },
-      { type: "text", text: "\n\n" },
-      { type: "text", text: "second prompt" },
-    ])
+    expect(seenPrompts[1]).toEqual([{ type: "text", text: "second prompt" }])
     await bridge.disposeAll()
   })
 
@@ -5452,7 +5589,8 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     expect(cancelCalls).toBe(1)
     expect(notifyCancelCalls).toBe(0)
     expect((bridge as any).getOrCreateSession(sid).awaitingSteerTurn).toBeUndefined()
-    expect((bridge as any).getOrCreateSession(sid).lastDeliveredUserTail).toBeUndefined()
+    // The interrupted prompt was written to agy, so it stays recorded as delivered.
+    expect((bridge as any).getOrCreateSession(sid).lastDeliveredUserTail?.run?.fingerprints?.length).toBe(1)
     await bridge.disposeAll()
   })
 

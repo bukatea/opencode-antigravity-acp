@@ -193,8 +193,16 @@ interface ActiveTurn {
   compactionFingerprintApplied?: string
   /** Prior compaction checkpoint fingerprint before this turn, restored on unstarted re-arm. */
   previousCompactionFingerprint?: string
-  /** Trailing user-message run being delivered by this turn (committed on first ACP update/settle). */
+  /**
+   * Trailing user-message run delivered by this turn. Committed as soon as the
+   * `session/prompt` request is written: `agy acp` adds the user message to its
+   * conversation on receipt, so a later steer or interrupt must not resend it.
+   */
   pendingDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
+  /** Delivered-tail marker before this turn, restored only if `agy` rejects the prompt. */
+  previousDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
+  /** Set once `session/prompt` has been written to `agy acp` for this turn. */
+  promptWritten?: boolean
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -1622,7 +1630,8 @@ export class SessionBridgeManager {
     turn.steerPending = false
     s.awaitingSteerTurn = true
     this.clearSteerCheckTimer(turn)
-    this.rearmUnstartedSessionState(s, turn)
+    // The prompt already reached agy (it steers natively): never re-arm what it has.
+    if (!turn.promptWritten) this.rearmUnstartedSessionState(s, turn)
     // Consume the single oldest steer that this yield is promoting so the next
     // turn does not spuriously re-yield on it if `session.inbox.delivered` lags,
     // while preserving any additional back-to-back steer IDs for the next turn.
@@ -1713,7 +1722,9 @@ export class SessionBridgeManager {
     if (!turn || turn.interrupted) return
     turn.interrupted = true
     this.clearSteerCheckTimer(turn)
-    this.rearmUnstartedSessionState(s, turn)
+    // A written prompt is already in agy's conversation (a cancel does not remove
+    // it), so its user messages, preamble and instructions stay delivered.
+    if (!turn.promptWritten) this.rearmUnstartedSessionState(s, turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -2978,11 +2989,8 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private markTurnReceivedAcpUpdate(s: BridgeSession, turn: ActiveTurn): void {
+  private markTurnReceivedAcpUpdate(_s: BridgeSession, turn: ActiveTurn): void {
     turn.receivedAcpUpdate = true
-    if (turn.pendingDeliveredUserTail && s.acpSessionId === turn.pendingDeliveredUserTail.acpSessionId) {
-      s.lastDeliveredUserTail = turn.pendingDeliveredUserTail
-    }
   }
 
   private handleAcpUpdate(
@@ -4263,6 +4271,14 @@ export class SessionBridgeManager {
             }
           }
           const pending = sendPrompt()
+          // `session/prompt` is written synchronously above. Record the user run
+          // as delivered now, not on the first reply event: a steer or interrupt
+          // that lands before agy starts replying must not resend it.
+          turn.promptWritten = true
+          turn.previousDeliveredUserTail = s.lastDeliveredUserTail
+          if (turn.pendingDeliveredUserTail && s.acpSessionId === turn.pendingDeliveredUserTail.acpSessionId) {
+            s.lastDeliveredUserTail = turn.pendingDeliveredUserTail
+          }
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
           // on the same live proc. Never rejects; clears itself on settle.
@@ -4397,6 +4413,10 @@ export class SessionBridgeManager {
                 return
               }
 
+              // agy rejected the prompt before replying: let a retry resend it.
+              if (!turn.receivedAcpUpdate && s.lastDeliveredUserTail === turn.pendingDeliveredUserTail) {
+                s.lastDeliveredUserTail = turn.previousDeliveredUserTail
+              }
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined
