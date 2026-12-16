@@ -972,4 +972,129 @@ describe("OPENCODE_SESSION_ID and EXAC_OPENCODE_HEADLESS propagation", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test("dangerouslySkipPermissions defaults false, honors plugin option and env var, and never applies to ephemeral turns", async () => {
+    const prevEnv = process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
+    delete process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
+    const root = makeTempDir("acp-skip-perms-")
+    try {
+      // Spawn args omit the flag unless explicitly true
+      expect(buildAgySpawnArgs({ cwd: root })).not.toContain("--dangerously-skip-permissions")
+      expect(buildAgySpawnArgs({ cwd: root, dangerouslySkipPermissions: false })).not.toContain(
+        "--dangerously-skip-permissions",
+      )
+      expect(buildAgySpawnArgs({ cwd: root, dangerouslySkipPermissions: true })).toContain(
+        "--dangerously-skip-permissions",
+      )
+
+      // Host env allowlist preserves ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
+      const preserved = buildSessionSpawnEnv(
+        { GC_AGENT: "steward" },
+        { ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" },
+        "ses_steward",
+      )
+      expect(preserved.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS).toBe("1")
+
+      const runBridge = async (pluginOptions?: Record<string, unknown>) => {
+        const spawned: AcpProcessOptions[] = []
+        let seq = 0
+        const ctx: any = {
+          options: pluginOptions,
+          location: { directory: root },
+          storage: { get: () => Effect.succeed(undefined), set: () => Effect.void },
+          session: {
+            get: () => Effect.succeed({ location: { directory: root } }),
+            update: () => Effect.void,
+          },
+          permission: { assert: () => Effect.void },
+        }
+        const bridge = new SessionBridgeManager(ctx, root, undefined, {
+          defaultCodeModeEnabled: false,
+          resolveSessionEnv: () => undefined,
+          createProc: (opts) => {
+            spawned.push(opts)
+            let closed = false
+            return {
+              get isClosed() {
+                return closed
+              },
+              initialize: async () => ({}),
+              authenticate: async () => ({}),
+              newSession: async () => ({ sessionId: `acp-sp-${++seq}` }),
+              resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+              setModel: async () => ({}),
+              setMode: async () => ({}),
+              setConfigOption: async () => ({}),
+              prompt: async (sid: string) => {
+                opts.onUpdate?.(sid, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                })
+                return { stopReason: "end_turn" }
+              },
+              dispose: async () => {
+                closed = true
+              },
+              killImmediate: () => {
+                closed = true
+              },
+            } as any
+          },
+        })
+
+        // Warm spare
+        await bridge.warmSession()
+        // Wait a tick for ensureWarmSpare to invoke createProc
+        await new Promise((r) => setTimeout(r, 10))
+
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        // Primary turn (claims warm spare)
+        const r1 = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": "ses_1", "x-opencode-request-kind": "primary" },
+        } as any)
+        await consumeStream(r1.stream)
+
+        // Second primary session (spawns fresh proc)
+        const r2 = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello 2" }] }],
+          headers: { "x-opencode-session-id": "ses_2", "x-opencode-request-kind": "primary" },
+        } as any)
+        await consumeStream(r2.stream)
+
+        // Ephemeral compaction turn (must always stay dangerouslySkipPermissions: false)
+        const rComp = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "compact" }] }],
+          headers: { "x-opencode-session-id": "ses_1", "x-opencode-request-kind": "compaction" },
+        } as any)
+        await consumeStream(rComp.stream)
+
+        await bridge.disposeAll()
+        return spawned
+      }
+
+      // Default (interactive): false everywhere
+      const defaultSpawns = await runBridge(undefined)
+      expect(defaultSpawns.length).toBe(3)
+      expect(defaultSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([false, false, false])
+
+      // Plugin option true (City headless): true for warm spare & primary, false for ephemeral
+      const optTrueSpawns = await runBridge({ dangerouslySkipPermissions: true })
+      expect(optTrueSpawns.length).toBe(3)
+      expect(optTrueSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([true, true, false])
+
+      // Env var overrides plugin option
+      process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "0"
+      const envOffSpawns = await runBridge({ dangerouslySkipPermissions: true })
+      expect(envOffSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([false, false, false])
+
+      process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1"
+      const envOnSpawns = await runBridge({ dangerouslySkipPermissions: false })
+      expect(envOnSpawns.map((s) => s.dangerouslySkipPermissions)).toEqual([true, true, false])
+    } finally {
+      if (prevEnv === undefined) delete process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS
+      else process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS = prevEnv
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

@@ -622,6 +622,7 @@ export class SessionBridgeManager {
   private readonly defaultAgyBin?: string
   private readonly defaultAgyHome?: string
   private readonly defaultIncludeDefaultCustomizations?: boolean
+  private readonly defaultDangerouslySkipPermissions: boolean
   /** Bounded map of latest prompt messageID per session (captured before first ACP turn too). */
   private lastPromptHookBySession = new Map<string, string>()
 
@@ -645,6 +646,7 @@ export class SessionBridgeManager {
       readonly defaultAgyBin?: string
       readonly defaultAgyHome?: string
       readonly defaultIncludeDefaultCustomizations?: boolean
+      readonly defaultDangerouslySkipPermissions?: boolean
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -677,6 +679,19 @@ export class SessionBridgeManager {
         : undefined
     this.defaultIncludeDefaultCustomizations =
       options?.defaultIncludeDefaultCustomizations ?? envIncludeCustom ?? optIncludeCustom
+    const envSkip = process.env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS?.trim().toLowerCase()
+    const envSkipPermissions =
+      envSkip === "false" || envSkip === "off" || envSkip === "0"
+        ? false
+        : envSkip === "true" || envSkip === "on" || envSkip === "1"
+          ? true
+          : undefined
+    const optSkipPermissions =
+      typeof ctx.options?.dangerouslySkipPermissions === "boolean"
+        ? ctx.options.dangerouslySkipPermissions
+        : undefined
+    this.defaultDangerouslySkipPermissions =
+      options?.defaultDangerouslySkipPermissions ?? envSkipPermissions ?? optSkipPermissions ?? false
     this.discoverModelsFn =
       options?.discoverModels ??
       ((cwd) =>
@@ -695,6 +710,8 @@ export class SessionBridgeManager {
           homeDir: opts.homeDir ?? this.defaultAgyHome,
           includeDefaultCustomizations:
             opts.includeDefaultCustomizations ?? this.defaultIncludeDefaultCustomizations,
+          dangerouslySkipPermissions:
+            opts.dangerouslySkipPermissions ?? this.defaultDangerouslySkipPermissions,
         }))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.resolveSessionEnvFn = options?.resolveSessionEnv ?? resolveSessionEnv
@@ -1032,7 +1049,7 @@ export class SessionBridgeManager {
       const holder: { owner?: BridgeSession } = {}
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
-        dangerouslySkipPermissions: false,
+        dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
         onUpdate: (updateSid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update, updateSid)
         },
@@ -2225,7 +2242,7 @@ export class SessionBridgeManager {
           env: spawnEnv,
           sessionId: openCodeSessionId,
           extraDirs: resolvedEnv?.extraDirs,
-          dangerouslySkipPermissions: false,
+          dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
           onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
