@@ -399,6 +399,8 @@ export interface AcpProcessOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   /** OpenCode session ID bound to this per-session `agy acp` process (injected as `OPENCODE_SESSION_ID`). */
   readonly sessionId?: string
+  /** Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value injected when absent from the spawn environment. */
+  readonly autoCompactOverride?: string
   readonly includeDefaultCustomizations?: boolean
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -518,6 +520,7 @@ export function buildAgySpawnEnv(
   optionOverride?: unknown,
   homeDirOverride?: string,
   sessionId?: string,
+  autoCompactOverride?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source }
   if (platform === "win32") {
@@ -534,6 +537,28 @@ export function buildAgySpawnEnv(
   const trimmedSessionId = sessionId?.trim()
   if (trimmedSessionId && trimmedSessionId !== "__default__") {
     env.OPENCODE_SESSION_ID = trimmedSessionId
+  }
+  const trimmedAutoCompact = autoCompactOverride?.trim()
+  if (trimmedAutoCompact) {
+    if (platform === "win32") {
+      let alreadySet = false
+      for (const [k, v] of Object.entries(env)) {
+        if (k.toLowerCase() !== "agy_cli_auto_compact_override") continue
+        if (typeof v === "string" && v.trim().length > 0) {
+          alreadySet = true
+        } else {
+          delete env[k]
+        }
+      }
+      if (!alreadySet) {
+        env.AGY_CLI_AUTO_COMPACT_OVERRIDE = trimmedAutoCompact
+      }
+    } else if (
+      typeof env.AGY_CLI_AUTO_COMPACT_OVERRIDE !== "string" ||
+      env.AGY_CLI_AUTO_COMPACT_OVERRIDE.trim().length === 0
+    ) {
+      env.AGY_CLI_AUTO_COMPACT_OVERRIDE = trimmedAutoCompact
+    }
   }
   const trimmedHome = homeDirOverride?.trim()
   if (trimmedHome && !source.HOME?.trim()) {
@@ -578,7 +603,14 @@ export function buildAgySpawnOptions(
   return {
     cwd: options.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: buildAgySpawnEnv(source, platform, options.authMethod, options.homeDir, options.sessionId),
+    env: buildAgySpawnEnv(
+      source,
+      platform,
+      options.authMethod,
+      options.homeDir,
+      options.sessionId,
+      options.autoCompactOverride,
+    ),
     detached: platform !== "win32",
     windowsHide: true,
   }

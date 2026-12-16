@@ -27,6 +27,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
+import { resolveAutoCompactOverride } from "./compaction-config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
@@ -465,7 +466,41 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const promptInput = rawInput ?? derivedInputFromTotal
+  // `agy acp` may report `inputTokens` as either total input (inclusive of cache
+  // reads, `totalTokens = inputTokens + outputTokens [+ thoughtTokens]`) or
+  // uncached input only (disjoint from cache reads, `totalTokens = inputTokens +
+  // cachedReadTokens + cachedWriteTokens + outputTokens [+ thoughtTokens]`).
+  // Only promote when cached tokens exist and explain the delta beyond output
+  // and `thoughtTokens`, capped at `rawInput + cachedTotal`, so separate
+  // `thoughtTokens` on inclusive-input responses are never folded into input.
+  const cachedTotal = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
+  let promptInput: number | undefined
+  if (rawInput !== undefined) {
+    if (cachedTotal > 0 && derivedInputFromTotal !== undefined) {
+      const delta = derivedInputFromTotal - rawInput
+      const deltaWithoutReasoning = delta - (reasoning ?? 0)
+      if (deltaWithoutReasoning > 0) {
+        promptInput =
+          delta === cachedTotal
+            ? rawInput + cachedTotal
+            : Math.min(rawInput + cachedTotal, rawInput + deltaWithoutReasoning)
+      } else if (delta > 0 && delta === cachedTotal && delta !== (reasoning ?? 0)) {
+        promptInput = rawInput + cachedTotal
+      } else {
+        promptInput = rawInput
+      }
+    } else if (
+      cachedTotal > 0 &&
+      derivedInputFromTotal === undefined &&
+      cachedTotal > rawInput
+    ) {
+      promptInput = rawInput + cachedTotal
+    } else {
+      promptInput = rawInput
+    }
+  } else {
+    promptInput = derivedInputFromTotal
+  }
   // `agy acp` returns turn-cumulative token sums in `session/prompt` `usage`
   // (summing input/cached tokens across every internal tool-call step), while
   // `usage_update.used` tracks live single-request context window occupancy.
@@ -630,6 +665,8 @@ export class SessionBridgeManager {
   private readonly defaultAgyHome?: string
   private readonly defaultIncludeDefaultCustomizations?: boolean
   private readonly defaultDangerouslySkipPermissions: boolean
+  private readonly defaultAutoCompactOverride?: unknown
+  private readonly resolveAutoCompactOverrideFn: typeof resolveAutoCompactOverride
   /** Bounded map of latest prompt messageID per session (captured before first ACP turn too). */
   private lastPromptHookBySession = new Map<string, string>()
 
@@ -654,6 +691,8 @@ export class SessionBridgeManager {
       readonly defaultAgyHome?: string
       readonly defaultIncludeDefaultCustomizations?: boolean
       readonly defaultDangerouslySkipPermissions?: boolean
+      readonly defaultAutoCompactOverride?: unknown
+      readonly resolveAutoCompactOverride?: typeof resolveAutoCompactOverride
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -698,6 +737,12 @@ export class SessionBridgeManager {
         : undefined
     this.defaultDangerouslySkipPermissions =
       options?.defaultDangerouslySkipPermissions ?? envSkipPermissions ?? optSkipPermissions ?? false
+    this.defaultAutoCompactOverride =
+      options?.defaultAutoCompactOverride !== undefined
+        ? options.defaultAutoCompactOverride
+        : ctx.options?.autoCompactOverride
+    this.resolveAutoCompactOverrideFn =
+      options?.resolveAutoCompactOverride ?? resolveAutoCompactOverride
     this.discoverModelsFn =
       options?.discoverModels ??
       ((cwd) =>
@@ -1052,8 +1097,15 @@ export class SessionBridgeManager {
     if (this.warmSpareLock) return this.warmSpareLock
     const p = (async () => {
       const holder: { owner?: BridgeSession } = {}
+      const autoCompactOverride = this.resolveAutoCompactOverrideFn({
+        env: process.env,
+        configEnv: process.env,
+        cwd: this.defaultCwd,
+        optionOverride: this.defaultAutoCompactOverride,
+      })
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
+        autoCompactOverride,
         dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
         onUpdate: (updateSid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update, updateSid)
@@ -2268,10 +2320,17 @@ export class SessionBridgeManager {
           if (this.disposed) throw new PluginDisposedError()
           throwIfStale()
         }
+        const autoCompactOverride = this.resolveAutoCompactOverrideFn({
+          env: spawnEnv ?? process.env,
+          configEnv: process.env,
+          cwd: s.cwd,
+          optionOverride: this.defaultAutoCompactOverride,
+        })
         proc = this.createProcFn({
           cwd: s.cwd,
           env: spawnEnv,
           sessionId: openCodeSessionId,
+          autoCompactOverride,
           extraDirs: resolvedEnv?.extraDirs,
           dangerouslySkipPermissions: this.defaultDangerouslySkipPermissions,
           onUpdate: (updateSid, update) => this.handleAcpUpdate(s, update, updateSid),
