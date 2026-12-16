@@ -619,6 +619,31 @@ export function fingerprintUserMessage(
   return hash.digest("hex").slice(0, 24)
 }
 
+/**
+ * System messages OpenCode added since the last substantive assistant turn,
+ * oldest first: mid-session instruction updates ("Instructions updated: …")
+ * for changed instruction entries, date, environment or agent. System messages
+ * before the first user/assistant message (the request's own system prompt)
+ * are never included. Host mode forwards these to agy as text.
+ */
+export function trailingSystemUpdates(prompt: LanguageModelV3Prompt): string[] {
+  const firstConversation = prompt.findIndex((m) => m.role !== "system")
+  if (firstConversation < 0) return []
+  const updates: string[] = []
+  for (let i = prompt.length - 1; i > firstConversation; i--) {
+    const msg = prompt[i]
+    if (msg.role === "user") continue
+    if (msg.role === "system") {
+      const text = typeof msg.content === "string" ? msg.content.trim() : ""
+      if (text) updates.push(text)
+      continue
+    }
+    if (isLocalStatusMessage(msg) || isEmptyAssistantMessage(msg)) continue
+    break
+  }
+  return updates.reverse()
+}
+
 export interface TrailingUserRunInfo {
   readonly priorCount: number
   readonly fingerprints: readonly string[]

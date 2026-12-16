@@ -40,13 +40,28 @@ export function hostAgentPath(geminiDir: string): string {
  */
 export function ensureHostAgentFile(geminiDir: string): string {
   const target = hostAgentPath(geminiDir)
-  try {
-    if (fs.readFileSync(target, "utf8") === HOST_AGENT_MARKDOWN) return target
-  } catch {}
-  fs.mkdirSync(path.dirname(target), { recursive: true })
+  const current = (): string | undefined => {
+    try {
+      return fs.readFileSync(target, "utf8")
+    } catch {
+      return undefined
+    }
+  }
+  if (current() === HOST_AGENT_MARKDOWN) return target
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmp, HOST_AGENT_MARKDOWN, { mode: 0o644 })
-  fs.renameSync(tmp, target)
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(tmp, HOST_AGENT_MARKDOWN, { mode: 0o644 })
+    fs.renameSync(tmp, target)
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+    // Another process (interactive OpenCode or a City) may have written it.
+    if (current() === HOST_AGENT_MARKDOWN) return target
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new Error(`Cannot write the agy host agent file ${target}: ${reason}`)
+  }
   return target
 }
 

@@ -124,7 +124,10 @@ The plugin then:
 - sends OpenCode's full system prompt (including session instructions such as a City role prompt) through `session/new` / `session/resume` `_meta.antigravity.systemPrompt.append`. A changed system prompt starts a fresh `agy` session with the plain-text history handoff;
 - always attaches the `oc` MCP relay with every OpenCode tool, loaded eagerly (`_meta.antigravity.forceAllToolsEager`), so the model sees OpenCode's own `read`, `edit`, `shell`, `subagent`/`task`, `question` and plugin tools. Calls run in OpenCode, under OpenCode's permissions, plugins and hooks, and `subagent`/`task` routes to any OpenCode agent and model. The Code Mode toggle cannot turn the relay off.
 
-`agy` still keeps three core tools that an empty agent cannot remove: `manage_task`, `list_resources` and `read_resource`. The preamble file is not used in host mode.
+- forwards instruction updates that OpenCode adds during a session (a new date, a changed environment or agent, edited instruction files) to `agy` once, as a `<system-update>` block before the next message;
+- never resumes an `agy` session created in the other mode, because `agy` ignores `--agent` when it resumes a conversation. Switching `hostAgent` on or off moves an existing session to a fresh `agy` session with the plain-text history handoff.
+
+`agy` still keeps three core tools that an empty agent cannot remove: `manage_task`, `list_resources` and `read_resource`. The preamble file is not used in host mode. Side requests without tools, such as `/btw`, cannot read files in host mode.
 
 ## Default tool bridge
 

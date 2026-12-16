@@ -621,7 +621,9 @@ export function buildAgySpawnOptions(
 
 /**
  * The gemini directory `agy` will actually use: the explicit `--gemini-dir`
- * when one is passed, else `<child HOME>/.gemini`.
+ * when one is passed, else the child's `ANTIGRAVITY_GEMINI_DIR` (relative
+ * values resolve against its HOME, like agy's default `.gemini`), else
+ * `<child HOME>/.gemini`.
  */
 export function resolveEffectiveGeminiDir(
   options: AcpProcessOptions,
@@ -631,6 +633,8 @@ export function resolveEffectiveGeminiDir(
   const explicit = resolveAgyGeminiDir(source, options.homeDir)
   if (explicit) return explicit
   const home = spawnEnv.HOME?.trim() || options.homeDir?.trim() || os.homedir()
+  const fromEnv = spawnEnv.ANTIGRAVITY_GEMINI_DIR?.trim()
+  if (fromEnv) return path.resolve(home, fromEnv)
   return path.join(home, ".gemini")
 }
 

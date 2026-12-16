@@ -40,6 +40,7 @@ import {
   hasUnseenNonAcpAssistantHistory,
   inspectTrailingUserRun,
   isSyntheticRestartAfterError,
+  trailingSystemUpdates,
   type TrailingUserRunInfo,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -300,6 +301,8 @@ interface BridgeSession {
    * aborted/steered turn omitted by OpenCode is never re-sent on the next turn.
    */
   lastDeliveredUserTail?: { readonly acpSessionId: string; readonly run: TrailingUserRunInfo }
+  /** Host mode: system updates already sent to this ACP session (sha256 prefixes). */
+  deliveredSystemUpdates?: { readonly acpSessionId: string; readonly hashes: Set<string> }
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -317,6 +320,8 @@ interface WarmSpare {
 }
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
+/** Marks a stored ACP session id created under the `opencode-host` agent. */
+const HOST_SESSION_TAG = "host:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const INSTRUCTIONS_STORAGE_KEY_PREFIX = "antigravity-acp:instructions:"
 const COMPACTION_STORAGE_KEY_PREFIX = "antigravity-acp:compaction:"
@@ -1097,6 +1102,13 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
+      if (this.hostAgent && !s.contextSnapshot) {
+        // Host mode cannot open or resume the session before OpenCode's system
+        // prompt and tools are known: doing so would force the first turn to
+        // drop agy's history for a handoff. Park a ready process instead.
+        void this.ensureWarmSpare().catch(() => {})
+        return this.getState(sessionID)
+      }
       if (!s.proc && !s.startLock) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
@@ -1989,10 +2001,20 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  /**
+   * Stored ACP session id for this mode. agy ignores `--agent` when it resumes a
+   * conversation, so a session created under the other mode (host agent vs the
+   * default Antigravity agent) is never resumed: it reads as absent, and the
+   * first turn starts a fresh session with the plain-text handoff.
+   */
   private async runStorageGet(sessionID: string): Promise<string | undefined> {
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
-      return typeof val === "string" && val.length > 0 ? val : undefined
+      if (typeof val !== "string" || val.length === 0) return undefined
+      const hostStored = val.startsWith(HOST_SESSION_TAG)
+      if (hostStored !== this.hostAgent) return undefined
+      const id = hostStored ? val.slice(HOST_SESSION_TAG.length) : val
+      return id.length > 0 ? id : undefined
     } catch {
       return undefined
     }
@@ -2001,7 +2023,10 @@ export class SessionBridgeManager {
   private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(
+          `${STORAGE_KEY_PREFIX}${sessionID}`,
+          this.hostAgent ? `${HOST_SESSION_TAG}${acpSessionId}` : acpSessionId,
+        ),
       )
     } catch {}
   }
@@ -4184,6 +4209,27 @@ export class SessionBridgeManager {
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: handoffMaxChars })
             : buildThinAcpPromptBlocks(options.prompt, { alreadyDelivered })
 
+        // Host mode: forward instruction updates OpenCode added mid-session as
+        // system messages; agy fixed its system prompt at session/new. Each is
+        // sent once per ACP session, recorded when the prompt is written.
+        const systemUpdateHashes: string[] = []
+        if (bridge.hostAgent) {
+          const sent =
+            s.deliveredSystemUpdates?.acpSessionId === acpSessionId ? s.deliveredSystemUpdates.hashes : undefined
+          const fresh = trailingSystemUpdates(options.prompt).filter((text) => {
+            const hash = createHash("sha256").update(text).digest("hex").slice(0, 16)
+            if (sent?.has(hash) || systemUpdateHashes.includes(hash)) return false
+            systemUpdateHashes.push(hash)
+            return true
+          })
+          if (fresh.length > 0) {
+            promptBlocks.unshift({
+              type: "text",
+              text: fresh.map((text) => `<system-update>\n${text}\n</system-update>`).join("\n\n"),
+            })
+          }
+        }
+
         const originPromptId = bridge.lastPromptHookBySession.get(sessionID)
         bridge.lastPromptHookBySession.delete(sessionID)
         const turn: ActiveTurn = {
@@ -4304,14 +4350,22 @@ export class SessionBridgeManager {
               throw firstErr
             }
           }
+          // A closed proc rejects without writing; otherwise the request is written
+          // synchronously inside sendPrompt(). Record the user run as delivered
+          // now, not on the first reply event: a steer or interrupt that lands
+          // before agy starts replying must not resend it.
+          const writable = !proc.isClosed
           const pending = sendPrompt()
-          // `session/prompt` is written synchronously above. Record the user run
-          // as delivered now, not on the first reply event: a steer or interrupt
-          // that lands before agy starts replying must not resend it.
-          turn.promptWritten = true
+          turn.promptWritten = writable
           turn.previousDeliveredUserTail = s.lastDeliveredUserTail
           if (turn.pendingDeliveredUserTail && s.acpSessionId === turn.pendingDeliveredUserTail.acpSessionId) {
             s.lastDeliveredUserTail = turn.pendingDeliveredUserTail
+          }
+          if (writable && systemUpdateHashes.length > 0) {
+            if (s.deliveredSystemUpdates?.acpSessionId !== acpSessionId) {
+              s.deliveredSystemUpdates = { acpSessionId, hashes: new Set() }
+            }
+            for (const hash of systemUpdateHashes) s.deliveredSystemUpdates.hashes.add(hash)
           }
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
@@ -4354,7 +4408,7 @@ export class SessionBridgeManager {
                 if (pendingCompactionFingerprint !== undefined) {
                   void bridge.runCompactionFingerprintSet(s.sessionID, pendingCompactionFingerprint)
                 }
-              } else {
+              } else if (!turn.promptWritten) {
                 bridge.rearmUnstartedSessionState(s, turn)
               }
               turn.promptSettled = true
@@ -4391,7 +4445,13 @@ export class SessionBridgeManager {
                 bridge.disposed ||
                 bridge.intentionallyDisposed.has(proc)
               ) return
+              // The prompt failed before agy replied. Resend it on the next turn:
+              // some failures (an upstream 5xx) may come after agy stored the
+              // message, but a duplicate is better than a lost message.
               bridge.rearmUnstartedSessionState(s, turn)
+              if (!turn.receivedAcpUpdate && s.lastDeliveredUserTail === turn.pendingDeliveredUserTail) {
+                s.lastDeliveredUserTail = turn.previousDeliveredUserTail
+              }
               if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.
@@ -4447,10 +4507,6 @@ export class SessionBridgeManager {
                 return
               }
 
-              // agy rejected the prompt before replying: let a retry resend it.
-              if (!turn.receivedAcpUpdate && s.lastDeliveredUserTail === turn.pendingDeliveredUserTail) {
-                s.lastDeliveredUserTail = turn.previousDeliveredUserTail
-              }
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined

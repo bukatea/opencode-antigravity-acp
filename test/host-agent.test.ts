@@ -125,6 +125,21 @@ describe("host agent file", () => {
     )
     expect(resolveEffectiveGeminiDir({ cwd: "/" }, { HOME: "/home/v" }, { HOME: "/home/v" })).toBe("/home/v/.gemini")
     expect(hostAgentPath("/home/v/.gemini")).toBe("/home/v/.gemini/config/agents/opencode-host.md")
+    // agy's ANTIGRAVITY_GEMINI_DIR applies when no --gemini-dir is passed.
+    expect(resolveEffectiveGeminiDir({ cwd: "/" }, { HOME: "/home/v", ANTIGRAVITY_GEMINI_DIR: "/g" }, {})).toBe("/g")
+    expect(resolveEffectiveGeminiDir({ cwd: "/" }, { HOME: "/home/v", ANTIGRAVITY_GEMINI_DIR: "g2" }, {})).toBe("/home/v/g2")
+  })
+
+  test("a write failure names the file and leaves no temporary file", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-agent-"))
+    try {
+      // `config` is a file, so the agents directory cannot be created.
+      fs.writeFileSync(path.join(dir, "config"), "not a directory")
+      expect(() => ensureHostAgentFile(dir)).toThrow(`Cannot write the agy host agent file ${hostAgentPath(dir)}`)
+      expect(fs.readdirSync(dir)).toEqual(["config"])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("spawn args select the host agent only in host mode", () => {
@@ -219,7 +234,7 @@ describe("host mode bridge", () => {
   test("a resumed session gets the system prompt again", async () => {
     const record = { newSessions: [] as any[], resumes: [] as any[], prompts: [] as any[][], spawnOptions: [] as any[] }
     const ctx = makeCtx({ hostAgent: true })
-    await Effect.runPromise(ctx.storage.set("antigravity-acp:session:ses-host-3", "acp-stored-1"))
+    await Effect.runPromise(ctx.storage.set("antigravity-acp:session:ses-host-3", "host:acp-stored-1"))
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-test", undefined, { createProc: makeFakeProc(record) })
     bridge.updateContextSnapshot("ses-host-3", { systemText: "PROMPT", agent: "worker", tools: TOOLS })
     const lm = bridge.createLanguageModel("gemini-4-hydrogen")
@@ -233,6 +248,75 @@ describe("host mode bridge", () => {
     )
     expect(record.resumes).toHaveLength(1)
     expect(record.resumes[0].meta).toEqual(hostSessionMeta("PROMPT"))
+    await bridge.disposeAll()
+  })
+
+  const newRecord = () => ({ newSessions: [] as any[], resumes: [] as any[], prompts: [] as any[][], spawnOptions: [] as any[] })
+  const turn = async (bridge: SessionBridgeManager, sid: string, prompt: any[]) =>
+    drain((await bridge.createLanguageModel("gemini-4-hydrogen").doStream({ prompt, headers: { "x-opencode-session-id": sid } } as any)).stream)
+  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+  const acpReply = { role: "assistant", content: [{ type: "text", text: "ok", providerOptions: { "antigravity-acp": { acp: true } } }] }
+
+  test("never resumes a session created under the other mode, because agy ignores --agent on resume", async () => {
+    const record = newRecord()
+    const ctx = makeCtx({ hostAgent: true })
+    await Effect.runPromise(ctx.storage.set("antigravity-acp:session:ses-mode", "acp-default-agent"))
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-test", undefined, { createProc: makeFakeProc(record) })
+    bridge.updateContextSnapshot("ses-mode", { systemText: "PROMPT", agent: "worker", tools: TOOLS })
+    await turn(bridge, "ses-mode", [userMsg("hi")])
+    expect(record.resumes).toEqual([])
+    expect(record.newSessions).toHaveLength(1)
+    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:ses-mode"))).toBe("host:acp-host-1")
+    await bridge.disposeAll()
+
+    // And the reverse: the default agent does not resume a host session.
+    const record2 = newRecord()
+    const bridge2 = new SessionBridgeManager(makeCtx({}), "/tmp/acp-host-test", undefined, { createProc: makeFakeProc(record2) })
+    const ctx2 = (bridge2 as any).ctx
+    await Effect.runPromise(ctx2.storage.set("antigravity-acp:session:ses-mode-2", "host:acp-host-9"))
+    bridge2.updateContextSnapshot("ses-mode-2", { systemText: "PROMPT", agent: "worker", tools: TOOLS })
+    await turn(bridge2, "ses-mode-2", [userMsg("hi")])
+    expect(record2.resumes).toEqual([])
+    expect(record2.newSessions).toHaveLength(1)
+    expect(await Effect.runPromise(ctx2.storage.get("antigravity-acp:session:ses-mode-2"))).toBe("acp-host-1")
+    await bridge2.disposeAll()
+  })
+
+  test("a warm-up before OpenCode's system prompt is known does not open or resume the session", async () => {
+    const record = newRecord()
+    const ctx = makeCtx({ hostAgent: true })
+    await Effect.runPromise(ctx.storage.set("antigravity-acp:session:ses-warm", "host:acp-stored-7"))
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-test", undefined, { createProc: makeFakeProc(record) })
+    await bridge.warmSession("ses-warm")
+    // The warm-up runs in the background; give it time to act.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(record.resumes).toEqual([])
+    expect(record.newSessions).toEqual([])
+    bridge.updateContextSnapshot("ses-warm", { systemText: "PROMPT", agent: "worker", tools: TOOLS })
+    await turn(bridge, "ses-warm", [userMsg("hi")])
+    // The first real turn resumes agy's own history with the system prompt.
+    expect(record.resumes).toHaveLength(1)
+    expect(record.resumes[0].meta).toEqual(hostSessionMeta("PROMPT"))
+    expect(record.newSessions).toEqual([])
+    await bridge.disposeAll()
+  })
+
+  test("forwards mid-session instruction updates once", async () => {
+    const record = newRecord()
+    const bridge = new SessionBridgeManager(makeCtx({ hostAgent: true }), "/tmp/acp-host-test", undefined, {
+      createProc: makeFakeProc(record),
+    })
+    bridge.updateContextSnapshot("ses-upd", { systemText: "PROMPT", agent: "worker", tools: TOOLS })
+    const update = { role: "system", content: "Instructions updated: today is Friday" }
+    await turn(bridge, "ses-upd", [userMsg("first")])
+    await turn(bridge, "ses-upd", [userMsg("first"), acpReply, update, userMsg("second")])
+    // A retry of the same request (e.g. after a steer) does not repeat the update.
+    await turn(bridge, "ses-upd", [userMsg("first"), acpReply, update, userMsg("second"), userMsg("third")])
+    expect(record.newSessions).toHaveLength(1)
+    expect(record.prompts[0]).toEqual([{ type: "text", text: "first" }])
+    expect(record.prompts[1][0]).toEqual({ type: "text", text: "<system-update>\nInstructions updated: today is Friday\n</system-update>" })
+    expect(JSON.stringify(record.prompts[1])).toContain("second")
+    expect(JSON.stringify(record.prompts[2])).not.toContain("system-update")
     await bridge.disposeAll()
   })
 })

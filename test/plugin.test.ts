@@ -4281,6 +4281,98 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     await bridge.disposeAll()
   })
 
+  /** A fake agy whose Nth prompt replies, stays silent until cancelled, or is rejected. */
+  const makeScriptedProc = (record: { prompts: any[]; cancels: number }, script: Array<"reply" | "silent" | "reject">) => {
+    let resolveSilent: ((res: any) => void) | undefined
+    return (opts: any) => {
+      const state = { closed: false }
+      const cancel = () => {
+        record.cancels++
+        resolveSilent?.({ stopReason: "cancelled" })
+      }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-scripted-1" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: cancel,
+        cancel: async () => {
+          cancel()
+          return true
+        },
+        prompt: async (sid: string, blocks: any[]) => {
+          record.prompts.push(blocks)
+          const step = script[record.prompts.length - 1] ?? "reply"
+          if (step === "reject") throw new Error("Invalid params: prompt rejected")
+          if (step === "silent") {
+            return await new Promise((resolve) => {
+              resolveSilent = resolve
+            })
+          }
+          opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      } as any
+    }
+  }
+  const acpReply = { role: "assistant", content: [{ type: "text", text: "ok", providerOptions: { "antigravity-acp": { acp: true } } }] }
+
+  test("on an established session, a steer before agy's reply does not resend the earlier message", async () => {
+    const record = { prompts: [] as any[], cancels: 0 }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeScriptedProc(record, ["reply", "silent", "reply"]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses-dup-established"
+    const headers = { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" }
+    const A = { role: "user", content: [{ type: "text", text: "question A" }] }
+    const B = { role: "user", content: [{ type: "text", text: "question B" }] }
+    const C = { role: "user", content: [{ type: "text", text: "follow-up C" }] }
+    await readAllParts((await lm.doStream({ prompt: [A], headers } as any)).stream)
+    bridge.recordPromptHook(sid, "msg-b", "steer")
+    const res2 = await lm.doStream({ prompt: [A, acpReply, B], headers } as any)
+    bridge.recordPromptHook(sid, "msg-c", "steer")
+    const parts2 = await readAllParts(res2.stream)
+    expect(parts2.find((p) => p.type === "finish")?.finishReason?.raw).toBe("steered")
+    await readAllParts((await lm.doStream({ prompt: [A, acpReply, B, { role: "assistant", content: [] }, C], headers } as any)).stream)
+    expect(record.prompts.length).toBe(3)
+    expect(record.prompts[1]).toEqual([{ type: "text", text: "question B" }])
+    expect(record.prompts[2]).toEqual([{ type: "text", text: "follow-up C" }])
+    await bridge.disposeAll()
+  })
+
+  test("on an established session, a rejected prompt is resent with the next message", async () => {
+    const record = { prompts: [] as any[], cancels: 0 }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeScriptedProc(record, ["reply", "reject", "reply"]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "ses-dup-established-reject", "x-opencode-request-kind": "primary" }
+    const A = { role: "user", content: [{ type: "text", text: "question A" }] }
+    const B = { role: "user", content: [{ type: "text", text: "question B" }] }
+    const C = { role: "user", content: [{ type: "text", text: "follow-up C" }] }
+    await readAllParts((await lm.doStream({ prompt: [A], headers } as any)).stream)
+    const parts2 = await readAllParts((await lm.doStream({ prompt: [A, acpReply, B], headers } as any)).stream)
+    expect(parts2.some((p) => p.type === "error")).toBe(true)
+    await readAllParts((await lm.doStream({ prompt: [A, acpReply, B, C], headers } as any)).stream)
+    expect(record.prompts.length).toBe(3)
+    const third = JSON.stringify(record.prompts[2])
+    expect(third).toContain("question B")
+    expect(third).toContain("follow-up C")
+    expect(third).not.toContain("question A")
+    await bridge.disposeAll()
+  })
+
   test("mid-turn steer waits for an in-flight native tool to finish then yields at tool boundary", async () => {
     let capturedOnUpdate: ((sid: string, u: any) => void) | undefined
     let resolvePrompt: ((res: any) => void) | undefined
