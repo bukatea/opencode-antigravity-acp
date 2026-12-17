@@ -31,6 +31,7 @@ import { resolveAutoCompactOverride } from "./compaction-config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
+  AGY_NOTICE_PATTERN,
   API_ERROR_ABORT_PATTERN,
   QUOTA_BANNER_PATTERN,
   STREAMED_API_ERROR_PATTERN,
@@ -41,7 +42,6 @@ import {
   hasUnseenNonAcpAssistantHistory,
   agyNoticeHoldStart,
   quotaBannerResetMs,
-  trailingAgyNotice,
   inspectTrailingUserRun,
   isSyntheticRestartAfterError,
   trailingSystemUpdates,
@@ -179,6 +179,8 @@ interface ActiveTurn {
   messageText?: string
   /** The reply's last line while it may still be an agy `⚠` notice; streamed once more output follows it. */
   heldText?: string
+  /** Set once agy sent reasoning or a tool call this turn: the reply is then never read as a bare notice. */
+  otherOutput?: boolean
   /** Set once handleInterrupt tears down this turn so late cancelled prompt settlements are ignored. */
   interrupted?: boolean
   /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
@@ -1036,13 +1038,12 @@ export class SessionBridgeManager {
   }
 
   /**
-   * The error for a turn whose whole reply was one agy `⚠` notice. A quota banner is the typed quota error
-   * with its stated reset. Any other notice (rate limit, sign-in, overload) trips the pool's 60s breaker and
-   * reports that cooldown: exaskill.model-fallback switches models only on an Antigravity message matching
-   * "Antigravity ACP quota (limit reached|cooldown active)", so this is the shape it fails over on.
+   * The error for a turn whose whole reply was one agy `⚠` notice other than the quota banner (rate limit,
+   * sign-in, overload). It trips the pool's 60s breaker and reports that cooldown: exaskill.model-fallback
+   * switches models only on an Antigravity message matching "Antigravity ACP quota (limit reached|cooldown
+   * active)", so this is the shape it fails over on.
    */
-  private agyNoticeError(text: string, bucket: QuotaBucket): AntigravityQuotaError {
-    if (QUOTA_BANNER_PATTERN.test(text)) return this.tripQuotaError(text, bucket)
+  private noticeCooldownError(text: string, bucket: QuotaBucket): AntigravityQuotaError {
     const rec = this.tripCircuitBreaker(text, bucket)
     return new AntigravityQuotaError(
       `Antigravity ACP quota cooldown active (60s remaining; ${bucket} pool) after agy ended the turn with only this notice: ${text.trim()}`,
@@ -2859,6 +2860,7 @@ export class SessionBridgeManager {
       })
     }
 
+    turn.otherOutput = true
     const toolCallId = `oc_question_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
     const result = await new Promise<McpCallToolResult>((resolve) => {
       turn.pendingMcpCalls.set(toolCallId, {
@@ -2931,6 +2933,7 @@ export class SessionBridgeManager {
         resolve,
       }
       turn.pendingMcpCalls.set(toolCallId, entry)
+      turn.otherOutput = true
 
       const onAbort = () => {
         if (!entry.resolved) {
@@ -3138,6 +3141,8 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    // A line held as a possible agy notice is part of the reply: an abort, exit or failed prompt keeps it.
+    this.releaseHeldText(turn)
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -3225,6 +3230,7 @@ export class SessionBridgeManager {
       if (typeof text !== "string" || text.length === 0) return
       if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
+      turn.otherOutput = true
       this.releaseHeldText(turn)
       if (turn.openTextId) {
         const tid = turn.openTextId
@@ -3317,6 +3323,7 @@ export class SessionBridgeManager {
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
+      turn.otherOutput = true
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
@@ -3476,34 +3483,40 @@ export class SessionBridgeManager {
 
   /**
    * The error for a settled reply that must not end as a clean success, or undefined. agy ends some failures
-   * as a normal turn whose last line is one `⚠` notice, alone or after part of a reply (1.5.32: "⚠ Individual
-   * quota reached. … Resets in 117h10m48s." then `end_turn`), and a refusal may carry no reply at all.
-   * `notice` is that trailing line when nothing followed it; the text before it stays in the failed message.
+   * as a normal `end_turn` that carries only a notice (1.5.32: "⚠ Individual quota reached. … Resets in
+   * 117h10m48s."), and a turn may end with no reply at all.
+   * - A quota banner as the reply's last line, with nothing after it, is the typed quota error; the text
+   *   before it stays in the failed message.
+   * - Any other agy notice counts only when it is the whole reply and the turn had no reasoning or tool call:
+   *   a model often ends a real answer with a `⚠` line.
+   * - An empty `end_turn` or refusal is a plain error: no cooldown, no failover.
+   * `reply.tail` is the reply's last line while it may still be a notice (held, not streamed).
    */
   private settledReplyError(
-    notice: string | undefined,
-    replyText: string,
+    reply: { readonly text: string; readonly tail: string | undefined; readonly otherOutput: boolean },
     stopReason: string | undefined,
     bucket: QuotaBucket,
   ): Error | undefined {
-    if (stopReason === "cancelled") return undefined
-    if (notice !== undefined) return this.agyNoticeError(notice, bucket)
-    if (stopReason === "refusal" && replyText.trim() === "") {
+    if (stopReason === "refusal" && reply.text.trim() === "") {
       return new Error('Antigravity ACP refused the request (stopReason "refusal") and sent no reply.')
     }
+    if (stopReason !== "end_turn") return undefined
+    if (reply.tail !== undefined && QUOTA_BANNER_PATTERN.test(reply.tail)) return this.tripQuotaError(reply.tail, bucket)
+    if (reply.otherOutput) return undefined
+    if (AGY_NOTICE_PATTERN.test(reply.text)) return this.noticeCooldownError(reply.text, bucket)
+    if (reply.text.trim() === "") return new Error("Antigravity ACP: agy ended the turn with no reply.")
     return undefined
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     // Only a still-held line can be the notice: later text, reasoning or a tool call released it as prose.
     const replyError = this.settledReplyError(
-      turn.heldText === undefined ? undefined : trailingAgyNotice(turn.heldText),
-      turn.messageText ?? "",
+      { text: turn.messageText ?? "", tail: turn.heldText, otherOutput: turn.otherOutput === true },
       turn.promptResult?.stopReason,
       quotaBucketForModel(s.lastModelId ?? ""),
     )
     if (replyError) {
-      // The notice is the error's message; it is not also streamed as assistant text. Text before it was.
+      // A notice is the error's message; it is not also streamed as assistant text. Text before it was.
       turn.heldText = undefined
       this.clearSteerCheckTimer(turn)
       s.lastError = replyError.message.slice(0, 180)
@@ -3641,6 +3654,7 @@ export class SessionBridgeManager {
     let openReasoningId: string | undefined
     let ephemeralContextUsed: number | undefined
     let ephemeralText = ""
+    let ephemeralOtherOutput = false
     let partSeq = 0
     let acpSessionId: string | undefined
     let proc: AcpProcess | undefined
@@ -3771,9 +3785,11 @@ export class SessionBridgeManager {
                   }
                   return
                 }
+                if (kind === "tool_call" || kind === "tool_call_update") ephemeralOtherOutput = true
                 if (kind === "agent_thought_chunk") {
                   const text = (update.content as any)?.text
                   if (typeof text !== "string" || text.length === 0) return
+                  ephemeralOtherOutput = true
                   if (!openReasoningId) {
                     openReasoningId = `r_${++partSeq}`
                     safeEnqueue({
@@ -3838,8 +3854,11 @@ export class SessionBridgeManager {
             closeBlocks()
             // A title, compaction or model-fallback probe answered only by an agy notice failed, too.
             const replyError = this.settledReplyError(
-              trailingAgyNotice(ephemeralText),
-              ephemeralText,
+              {
+                text: ephemeralText,
+                tail: ephemeralText.slice(agyNoticeHoldStart(ephemeralText)) || undefined,
+                otherOutput: ephemeralOtherOutput,
+              },
               result?.stopReason,
               quotaBucketForModel(modelID),
             )

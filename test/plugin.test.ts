@@ -96,6 +96,35 @@ async function readAllParts(stream: ReadableStream<any>) {
   return parts
 }
 
+/** Real agy answers every turn, and an empty end_turn is an error, so fake agy prompts reply first. */
+const AGY_REPLY = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } as const
+
+/**
+ * Wraps a fake agy for tests about other behaviour: a prompt that settles end_turn without a reply, reasoning
+ * or tool call answers "ok" first.
+ */
+function answering(createProc: (opts: any) => any) {
+  const wrapped = new WeakSet<object>()
+  return (opts: any) => {
+    const answered = new Set<string>()
+    const onUpdate = (sid: string, update: any) => {
+      if (/^(agent_message_chunk|agent_thought_chunk|tool_call)/.test(update?.sessionUpdate ?? "")) answered.add(sid)
+      opts.onUpdate?.(sid, update)
+    }
+    const proc = createProc({ ...opts, onUpdate })
+    if (wrapped.has(proc)) return proc
+    wrapped.add(proc)
+    const prompt = proc.prompt
+    proc.prompt = async (sid: string, ...rest: any[]) => {
+      answered.delete(sid)
+      const result = await prompt.call(proc, sid, ...rest)
+      if (result?.stopReason === "end_turn" && !answered.has(sid)) onUpdate(sid, AGY_REPLY)
+      return result
+    }
+    return proc
+  }
+}
+
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
   const t0 = Date.now()
   while (!cond()) {
@@ -809,6 +838,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         setConfigOption: async () => {},
         prompt: async (_sid: string, prompt: any[]) => {
           capturedPrompt = prompt
+          ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
           return { stopReason: "end_turn" }
         },
       }
@@ -989,6 +1019,7 @@ describe("History sanitizer & cross-model context handoff", () => {
           setConfigOption: async () => {},
           prompt: async (_sid: string, prompt: any[]) => {
             capturedPrompt = prompt
+            ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
             return { stopReason: "end_turn" }
           },
         }
@@ -1023,6 +1054,7 @@ describe("History sanitizer & cross-model context handoff", () => {
           setConfigOption: async () => {},
           prompt: async (_sid: string, prompt: any[]) => {
             capturedPrompt = prompt
+            ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
             return { stopReason: "end_turn" }
           },
         }
@@ -1216,7 +1248,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     const st = await bridge.warmSession("ses-warm-1")
@@ -1278,7 +1310,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     // Warm creates the ACP session before contextSnapshot exists (empty tools).
@@ -1348,7 +1380,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     await bridge.warmSession("")
@@ -1512,7 +1544,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     // Turn 1 on claude-opus-5-5 hits pool quota.
@@ -1903,7 +1935,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const exits: any[] = []
     const resumed: string[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: ({ onExit }) => {
+      createProc: answering(({ onExit }) => {
         const proc = makeIdleFakeProc()
         proc.resumeSession = async ({ sessionId }: any) => {
           resumed.push(sessionId)
@@ -1912,7 +1944,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         exits.push(onExit)
         procs.push(proc)
         return proc
-      },
+      }),
     })
     try {
       for (let i = 0; i < 93; i++) {
@@ -1989,11 +2021,11 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     proc.cancel = async () => cancelled.resolve()
     let created = false
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         if (created) return makeIdleFakeProc()
         created = true
         return proc
-      },
+      }),
     })
     try {
       const one = primaryTurn(bridge, "same")
@@ -2096,7 +2128,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-stale" })
     let captured: any[] | undefined
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake = makeIdleFakeProc((prompt) => {
           captured = prompt
           return Promise.resolve({ stopReason: "end_turn" })
@@ -2105,7 +2137,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           throw Object.assign(new Error("session gone"), { acpCode: -32002 })
         }
         return fake as any
-      },
+      }),
     })
     await bridge.warmSession(SESSION_ID)
     await waitFor(() => bridge.getState(SESSION_ID).connected)
@@ -2138,13 +2170,13 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     let captured2: any[] | undefined
     const ctx2 = makeMockCtx({ "antigravity-acp:session:ses-handoff-ok": "acp-live" })
     const bridge2 = new SessionBridgeManager(ctx2, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake = makeIdleFakeProc((prompt) => {
           captured2 = prompt
           return Promise.resolve({ stopReason: "end_turn" })
         })
         return fake as any
-      },
+      }),
     })
     await bridge2.warmSession("ses-handoff-ok")
     await waitFor(() => bridge2.getState("ses-handoff-ok").connected)
@@ -2201,7 +2233,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     let resolveFirst!: (v: any) => void
     const factoryCalls: any[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake: any = {
           get isClosed() {
             return false
@@ -2232,7 +2264,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         }
         factoryCalls.push(fake)
         return fake
-      },
+      }),
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const sid = "ses-settle-order"
@@ -2266,7 +2298,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const factoryCalls: any[] = []
     let promptCalls = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const state = { disposed: false, closed: false }
         const fake: any = {
           get disposed() {
@@ -2301,7 +2333,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         }
         factoryCalls.push(fake)
         return fake
-      },
+      }),
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const sid = "ses-settle-hang"
@@ -2738,6 +2770,8 @@ describe("CodeRabbit final 8 findings", () => {
         cancel: async () => {},
         prompt: async () => {
           promptCalls.push("prompt")
+          // The proc is installed directly, so it replies through the bridge.
+          ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
           return { stopReason: "end_turn" }
         },
         dispose: async () => {},
@@ -2827,7 +2861,7 @@ describe("CodeRabbit final 8 findings", () => {
     }
     let n = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeProc(n++),
+      createProc: answering(() => makeProc(n++)),
     })
     bridgeRef = bridge
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -2880,7 +2914,7 @@ describe("CodeRabbit final 8 findings", () => {
       },
     })
     const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => failingResume() as any,
+      createProc: answering(() => failingResume() as any),
     })
     await bridge1.warmSession(SESSION_ID)
     await waitFor(() => (bridge1 as any).getOrCreateSession(SESSION_ID).proc !== undefined)
@@ -2893,7 +2927,7 @@ describe("CodeRabbit final 8 findings", () => {
     // still deliver prior history via handoff (resume fails again → fresh).
     let captured: any[] | undefined
     const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const base: any = failingResume()
         const origPrompt = base.prompt
         base.prompt = async (_sid: string, prompt: any[]) => {
@@ -2901,7 +2935,7 @@ describe("CodeRabbit final 8 findings", () => {
           return origPrompt()
         }
         return base
-      },
+      }),
     })
     const lm = bridge2.createLanguageModel("gemini-4-neon")
     const acpPrompt = [
@@ -2931,7 +2965,7 @@ describe("Token/context window usage reporting", () => {
   function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>) {
     let onUpdateRef: any
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: ({ onUpdate }) => {
+      createProc: answering(({ onUpdate }) => {
         onUpdateRef = onUpdate
         return {
           isClosed: false,
@@ -2949,7 +2983,7 @@ describe("Token/context window usage reporting", () => {
           prompt: promptImpl(onUpdate),
           dispose: async () => {},
         } as any
-      },
+      }),
     })
     return { bridge, getOnUpdate: () => onUpdateRef }
   }
@@ -3680,7 +3714,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     const calls = { resume: 0, newSession: 0, prompts: [] as string[] }
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       onCatalogChanged: extra?.onCatalogChanged,
-      createProc: () =>
+      createProc: answering(() =>
         ({
           isClosed: false,
           initialize: async () => ({}),
@@ -3706,7 +3740,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
             return { stopReason: "end_turn" }
           },
           dispose: async () => {},
-        }) as any,
+        }) as any),
     })
     holder.bridge = bridge
     const turn = async () => {
@@ -4211,17 +4245,109 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     )
   })
 
-  test("text, then another ⚠ notice as the last line, ends with the cooldown error and keeps the text", async () => {
-    const { bridge, parts, err, text } = await runBannerTurn(
-      "ses-notice-after-text",
-      bannerProc(["Checking the logs now.\n", "⚠ Rate limit exceeded. Try again later."]),
-    )
-    expect(err?.name).toBe("AntigravityQuotaError")
-    expect(err?.code).toBe("circuit_open")
-    expect(err?.message).toMatch(MODEL_FALLBACK_LIMIT)
-    expect(err?.message).toContain("⚠ Rate limit exceeded. Try again later.")
-    expect(text).toBe("Checking the logs now.\n")
-    expect(parts.some((p) => p.type === "finish")).toBe(false)
+  // A model often ends a real answer with a ⚠ line. Only a quota banner may end a reply as an error; any other
+  // notice must be the whole reply, with no reasoning or tool call, ending in end_turn.
+  async function expectOrdinaryReply(
+    sid: string,
+    chunks: Array<string | { thought: string }>,
+    stopReason = "end_turn",
+    kind = "primary",
+  ) {
+    const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks, stopReason), "gemini-4-neon", kind)
+    expect(err).toBeUndefined()
+    expect(text).toBe(chunks.filter((c): c is string => typeof c === "string").join(""))
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe(stopReason)
+    expect(bridge.getState(sid).cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+  }
+
+  test("text, then a ⚠ warning line, is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-after-text", ["Fix applied.\n\n⚠️ **Warning:** this deletes your data."], "end_turn", kind)
+      await expectOrdinaryReply("ses-notice-after-text", ["Checking the logs now.\n", "⚠ Rate limit exceeded. Try again later."], "end_turn", kind)
+    }
+  })
+
+  test("a whole reply that is one ⚠️ emoji warning is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-whole", ["⚠️ Careful: this command deletes your data."], "end_turn", kind)
+    }
+  })
+
+  test("reasoning, then a ⚠ line, is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-after-thought", [{ thought: "Check the tests." }, "⚠️ Heads up: tests skipped."], "end_turn", kind)
+      await expectOrdinaryReply("ses-notice-after-thought", [{ thought: "Check the tests." }, "⚠ Rate limit exceeded."], "end_turn", kind)
+    }
+  })
+
+  test("a ⚠ line that opens with the quota words but is prose is an ordinary answer", async () => {
+    await expectOrdinaryReply("ses-warn-quota-words", ["⚠ Individual quota reached is what agy prints."])
+  })
+
+  test("a reply cut off by max_tokens at a ⚠ line is kept as a length stop", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-max-tokens", ["⚠ Next step will"], "max_tokens", kind)
+    }
+  })
+
+  test("an empty end_turn is a plain error with no cooldown", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      const { bridge, parts, err } = await runBannerTurn("ses-empty-turn", bannerProc([], "end_turn"), "gemini-4-neon", kind)
+      expect(err?.message).toContain("agy ended the turn with no reply")
+      expect(err?.name).not.toBe("AntigravityQuotaError")
+      expect(err?.message).not.toMatch(MODEL_FALLBACK_LIMIT)
+      expect(parts.some((p) => p.type === "finish")).toBe(false)
+      expect(bridge.getState("ses-empty-turn").cooldownUntil).toBeNull()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("an abort keeps a line held as a possible notice", async () => {
+    let delivered = false
+    let finishPrompt: ((r: any) => void) | undefined
+    const proc = (opts: any) =>
+      ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-abort-held" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => finishPrompt?.({ stopReason: "cancelled" }),
+        prompt: (sid: string) =>
+          new Promise((resolve) => {
+            finishPrompt = resolve
+            opts.onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Working on it.\n⚠ Rate limit exceeded." },
+            })
+            delivered = true
+          }),
+        dispose: async () => {},
+      }) as any
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: proc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": "ses-abort-held", "x-opencode-request-kind": "primary" },
+    } as any)
+    const reading = readAllParts(res.stream)
+    await waitFor(() => delivered)
+    await bridge.handleInterrupt("ses-abort-held", "Aborted")
+    const parts = await reading
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    expect(text).toBe("Working on it.\n⚠ Rate limit exceeded.")
+    expect((parts.find((p) => p.type === "error") as any)?.error?.message).toBe("Aborted")
     await bridge.disposeAll()
   })
 
@@ -4319,7 +4445,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     for (const notice of [
       "⚠ Rate limit exceeded. Try again in a few minutes.",
       "\n⚠ Your sign-in has expired. Run agy login to continue.\n",
-      "⚠️ The model is overloaded right now.",
+      "⚠ The model is overloaded right now.",
     ]) {
       const { bridge, parts, err, text } = await runBannerTurn("ses-notice", bannerProc([notice]))
       expect(err?.name).toBe("AntigravityQuotaError")

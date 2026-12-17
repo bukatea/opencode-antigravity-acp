@@ -30,8 +30,13 @@ export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\s*)?API error \(attempt \d
 export const QUOTA_BANNER_PATTERN =
   /^\s*(?:⚠\uFE0F?\s*)?Individual\s+quota\s+reached(?:\s*[.!:][^\n]*)?\s*$/i
 
-/** Any whole reply that is one agy `⚠` notice line (quota, rate limit, sign-in, overload). */
-export const AGY_NOTICE_PATTERN = /^\s*⚠\uFE0F?\s*\S[^\n]*\s*$/
+/**
+ * A whole reply that is one agy `⚠` notice line (rate limit, sign-in, overload). agy prints its notices with
+ * the bare sign U+26A0 (the quota banner and its `⚠ API error` retry banner); a model writing an emoji warning
+ * usually adds U+FE0F, so `⚠️` is never read as a notice. A line that opens with the quota words is decided by
+ * QUOTA_BANNER_PATTERN alone ("⚠ Individual quota reached is what agy prints." is prose).
+ */
+export const AGY_NOTICE_PATTERN = /^\s*⚠(?!\uFE0F)\s*(?!Individual\s+quota\s+reached\b)\S[^\n]*\s*$/i
 
 const BANNER_WORDS = "individual quota reached"
 
@@ -59,11 +64,6 @@ export function agyNoticeHoldStart(text: string): number {
   return text.slice(0, start).trim() === "" ? 0 : start
 }
 
-/** The agy notice that ends `text` as its last non-empty line, or undefined. */
-export function trailingAgyNotice(text: string): string | undefined {
-  const tail = text.slice(agyNoticeHoldStart(text))
-  return QUOTA_BANNER_PATTERN.test(tail) || AGY_NOTICE_PATTERN.test(tail) ? tail : undefined
-}
 
 const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
 const RESETS_IN = /\bResets\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)(?![a-z])\s*)+)/i
