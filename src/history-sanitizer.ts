@@ -24,18 +24,55 @@ export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\s*)?API error \(attempt \d
  * `agent_message_chunk` banner followed by `stopReason: "end_turn"`, with no
  * JSON-RPC error and no structured field:
  * `\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n`
- * Match only that whole single-line banner, never prose that merely quotes it.
+ * Match only a whole reply that is that one line (the ⚠, with or without U+FE0F, is optional), never prose that
+ * merely quotes it or starts a sentence with the same words ("Individual quota reached is what agy prints…").
  */
-export const QUOTA_BANNER_PATTERN = /^\s*⚠\s*Individual quota reached\.[^\n]*\s*$/
+export const QUOTA_BANNER_PATTERN =
+  /^\s*(?:⚠\uFE0F?\s*)?Individual\s+quota\s+reached(?:\s*[.!:][^\n]*)?\s*$/i
 
-const QUOTA_BANNER_RESET = /\bResets in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\./
+/** Any whole reply that is one agy `⚠` notice line (quota, rate limit, sign-in, overload). */
+export const AGY_NOTICE_PATTERN = /^\s*⚠\uFE0F?\s*\S[^\n]*\s*$/
 
-/** The reset a quota banner states ("Resets in 118h6m9s."), in ms, or undefined when it states none. */
-export function quotaBannerResetMs(text: string): number | undefined {
-  const m = QUOTA_BANNER_RESET.exec(text)
-  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return undefined
-  const ms = ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000
-  return ms > 0 ? ms : undefined
+const BANNER_WORDS = "individual quota reached"
+
+/**
+ * Whether text that opens a reply may still grow into one agy notice line, so it is held back
+ * until more text or the end of the turn decides. Whitespace alone may precede a notice.
+ */
+export function mayBecomeAgyNotice(text: string): boolean {
+  const line = text.trim()
+  if (line === "") return true
+  if (line.includes("\n")) return false
+  if (line.startsWith("⚠")) return true
+  const words = line.replace(/\s+/g, " ").toLowerCase()
+  return BANNER_WORDS.startsWith(words) || QUOTA_BANNER_PATTERN.test(line)
+}
+
+const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
+const RESETS_IN = /\bResets\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)(?![a-z])\s*)+)/i
+const RESETS_IN_PART = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![a-z])/gi
+const RESETS_AT = /\bResets\s+at\s+([^\n]+)/i
+
+/**
+ * The reset a quota message states, in ms from `now`, or undefined when it states none that can be read:
+ * "Resets in 118h6m9s.", "Resets in 2d3h", "Resets in 9.5s", "Resets in 750ms", or "Resets at <time>"
+ * when `Date.parse` reads the time.
+ */
+export function quotaBannerResetMs(text: string, now = Date.now()): number | undefined {
+  const inMatch = RESETS_IN.exec(text)
+  if (inMatch) {
+    let ms = 0
+    for (const [, amount, unit] of inMatch[1].matchAll(RESETS_IN_PART)) {
+      ms += Number(amount) * UNIT_MS[unit.toLowerCase()]
+    }
+    return ms > 0 ? Math.round(ms) : undefined
+  }
+  const atMatch = RESETS_AT.exec(text)
+  if (atMatch) {
+    const at = Date.parse(atMatch[1].trim().replace(/\.$/, ""))
+    if (Number.isFinite(at) && at > now) return at - now
+  }
+  return undefined
 }
 
 const ALLOWED_INSTRUCTION_KEYS = new Set([
