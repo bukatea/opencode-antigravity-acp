@@ -48,6 +48,23 @@ export function mayBecomeAgyNotice(text: string): boolean {
   return BANNER_WORDS.startsWith(words) || QUOTA_BANNER_PATTERN.test(line)
 }
 
+/**
+ * Where the part of reply text that may still become one trailing agy notice line starts: its last non-empty
+ * line and the whitespace after it, or `text.length` when that line cannot be a notice. Whitespace-only text
+ * before that line is held with it, so a lone notice never streams as a blank reply.
+ */
+export function agyNoticeHoldStart(text: string): number {
+  const start = text.trimEnd().lastIndexOf("\n") + 1
+  if (!mayBecomeAgyNotice(text.slice(start))) return text.length
+  return text.slice(0, start).trim() === "" ? 0 : start
+}
+
+/** The agy notice that ends `text` as its last non-empty line, or undefined. */
+export function trailingAgyNotice(text: string): string | undefined {
+  const tail = text.slice(agyNoticeHoldStart(text))
+  return QUOTA_BANNER_PATTERN.test(tail) || AGY_NOTICE_PATTERN.test(tail) ? tail : undefined
+}
+
 const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
 const RESETS_IN = /\bResets\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)(?![a-z])\s*)+)/i
 const RESETS_IN_PART = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![a-z])/gi

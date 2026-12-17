@@ -31,7 +31,6 @@ import { resolveAutoCompactOverride } from "./compaction-config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
-  AGY_NOTICE_PATTERN,
   API_ERROR_ABORT_PATTERN,
   QUOTA_BANNER_PATTERN,
   STREAMED_API_ERROR_PATTERN,
@@ -40,8 +39,9 @@ import {
   extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
-  mayBecomeAgyNotice,
+  agyNoticeHoldStart,
   quotaBannerResetMs,
+  trailingAgyNotice,
   inspectTrailingUserRun,
   isSyntheticRestartAfterError,
   trailingSystemUpdates,
@@ -175,12 +175,10 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
-  /** All assistant text agy sent this turn, streamed or held, for the end-of-turn notice check. */
+  /** All assistant text agy sent this turn, streamed or held. */
   messageText?: string
-  /** Opening text that may still be one whole agy `⚠` notice; streamed once more output shows it is not. */
+  /** The reply's last line while it may still be an agy `⚠` notice; streamed once more output follows it. */
   heldText?: string
-  /** Set once assistant text has been streamed to OpenCode; nothing is held after that. */
-  textStreamed?: boolean
   /** Set once handleInterrupt tears down this turn so late cancelled prompt settlements are ignored. */
   interrupted?: boolean
   /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
@@ -3085,7 +3083,6 @@ export class SessionBridgeManager {
   }
 
   private streamText(turn: ActiveTurn, text: string): void {
-    turn.textStreamed = true
     if (turn.openReasoningId) {
       const rid = turn.openReasoningId
       turn.openReasoningId = undefined
@@ -3310,15 +3307,12 @@ export class SessionBridgeManager {
       if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
       turn.messageText = (turn.messageText ?? "") + chunk
-      // agy reports some failures only as one `⚠` notice line and then a normal end_turn. Hold opening text
-      // that may still be such a notice; finalizeTurnStop decides once the turn ends, and any further output
-      // releases it as ordinary text.
-      if (!turn.textStreamed && mayBecomeAgyNotice(text)) {
-        turn.heldText = text
-        return
-      }
-      turn.heldText = undefined
-      this.streamText(turn, text)
+      // agy reports some failures only as one `⚠` notice line and then a normal end_turn, alone or after part
+      // of a reply. Hold the last line while it may still be such a notice; finalizeTurnStop decides once the
+      // turn ends, and any further text, reasoning or tool call releases it as ordinary text.
+      const holdAt = agyNoticeHoldStart(text)
+      if (holdAt > 0) this.streamText(turn, text.slice(0, holdAt))
+      turn.heldText = holdAt < text.length ? text.slice(holdAt) : undefined
       return
     }
 
@@ -3482,30 +3476,34 @@ export class SessionBridgeManager {
 
   /**
    * The error for a settled reply that must not end as a clean success, or undefined. agy ends some failures
-   * as a normal turn whose whole text is one `⚠` notice line (1.5.32: "⚠ Individual quota reached. … Resets in
-   * 117h10m48s." then `end_turn`), and a refusal may carry no reply at all.
+   * as a normal turn whose last line is one `⚠` notice, alone or after part of a reply (1.5.32: "⚠ Individual
+   * quota reached. … Resets in 117h10m48s." then `end_turn`), and a refusal may carry no reply at all.
+   * `notice` is that trailing line when nothing followed it; the text before it stays in the failed message.
    */
   private settledReplyError(
-    text: string,
+    notice: string | undefined,
+    replyText: string,
     stopReason: string | undefined,
     bucket: QuotaBucket,
   ): Error | undefined {
     if (stopReason === "cancelled") return undefined
-    if (QUOTA_BANNER_PATTERN.test(text) || AGY_NOTICE_PATTERN.test(text)) return this.agyNoticeError(text, bucket)
-    if (stopReason === "refusal" && text.trim() === "") {
+    if (notice !== undefined) return this.agyNoticeError(notice, bucket)
+    if (stopReason === "refusal" && replyText.trim() === "") {
       return new Error('Antigravity ACP refused the request (stopReason "refusal") and sent no reply.')
     }
     return undefined
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    // Only a still-held line can be the notice: later text, reasoning or a tool call released it as prose.
     const replyError = this.settledReplyError(
+      turn.heldText === undefined ? undefined : trailingAgyNotice(turn.heldText),
       turn.messageText ?? "",
       turn.promptResult?.stopReason,
       quotaBucketForModel(s.lastModelId ?? ""),
     )
     if (replyError) {
-      // The notice is the error's message; it is not also streamed as assistant text.
+      // The notice is the error's message; it is not also streamed as assistant text. Text before it was.
       turn.heldText = undefined
       this.clearSteerCheckTimer(turn)
       s.lastError = replyError.message.slice(0, 180)
@@ -3839,7 +3837,12 @@ export class SessionBridgeManager {
             }
             closeBlocks()
             // A title, compaction or model-fallback probe answered only by an agy notice failed, too.
-            const replyError = this.settledReplyError(ephemeralText, result?.stopReason, quotaBucketForModel(modelID))
+            const replyError = this.settledReplyError(
+              trailingAgyNotice(ephemeralText),
+              ephemeralText,
+              result?.stopReason,
+              quotaBucketForModel(modelID),
+            )
             if (replyError) {
               safeError(replyError)
               return

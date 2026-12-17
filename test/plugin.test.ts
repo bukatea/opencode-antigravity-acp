@@ -4047,7 +4047,8 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
   const QUOTA_BANNER =
     "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n"
 
-  function bannerProc(chunks: string[], stopReason = "end_turn", promptError?: Error) {
+  // A string is an agent_message_chunk; `{ thought }` is an agent_thought_chunk.
+  function bannerProc(chunks: Array<string | { thought: string }>, stopReason = "end_turn", promptError?: Error) {
     return (opts: any) => {
       const onUpdate = opts.onUpdate
       const state = { closed: false }
@@ -4066,8 +4067,12 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
         notifyCancel: () => {},
         cancel: async () => {},
         prompt: async (sid: string) => {
-          for (const text of chunks) {
-            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+          for (const c of chunks) {
+            if (typeof c === "string") {
+              onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: c } })
+            } else {
+              onUpdate?.(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: c.thought } })
+            }
           }
           if (promptError) throw promptError
           return { stopReason }
@@ -4171,7 +4176,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     return { bridge, parts, err, text }
   }
 
-  async function expectQuotaError(sid: string, chunks: string[], statedMs: number) {
+  async function expectQuotaError(sid: string, chunks: string[], statedMs: number, keptText = "") {
     const before = Date.now()
     const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks))
     expect(err?.name).toBe("AntigravityQuotaError")
@@ -4183,10 +4188,56 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     const at = Date.parse(RESETS_AT_ISO.exec(err?.message)?.[1] ?? "")
     expect(at).toBeGreaterThanOrEqual(before + statedMs)
     expect(at).toBeLessThanOrEqual(Date.now() + statedMs)
-    expect(text).toBe("")
+    expect(text).toBe(keptText)
     expect(parts.some((p) => p.type === "finish")).toBe(false)
     await bridge.disposeAll()
   }
+
+  test("text, then a quota banner in its own chunk, ends with the quota error and keeps the text", async () => {
+    await expectQuotaError(
+      "ses-banner-after-text",
+      ["Working on it.\n", "⚠ Individual quota reached. Resets in 5h."],
+      5 * 3_600_000,
+      "Working on it.\n",
+    )
+  })
+
+  test("text and a quota banner in one chunk, split by a newline, end with the quota error and keep the text", async () => {
+    await expectQuotaError(
+      "ses-banner-same-chunk",
+      ["Working on it.\n⚠ Individual quota reached. Resets in 5h.\n"],
+      5 * 3_600_000,
+      "Working on it.\n",
+    )
+  })
+
+  test("text, then another ⚠ notice as the last line, ends with the cooldown error and keeps the text", async () => {
+    const { bridge, parts, err, text } = await runBannerTurn(
+      "ses-notice-after-text",
+      bannerProc(["Checking the logs now.\n", "⚠ Rate limit exceeded. Try again later."]),
+    )
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.code).toBe("circuit_open")
+    expect(err?.message).toMatch(MODEL_FALLBACK_LIMIT)
+    expect(err?.message).toContain("⚠ Rate limit exceeded. Try again later.")
+    expect(text).toBe("Checking the logs now.\n")
+    expect(parts.some((p) => p.type === "finish")).toBe(false)
+    await bridge.disposeAll()
+  })
+
+  test("a banner line followed by reasoning or by more text is ordinary text", async () => {
+    for (const chunks of [
+      ["Working on it.\n⚠ Individual quota reached. Resets in 5h.", { thought: "Retry the read." }],
+      ["Working on it.\n", "⚠ Individual quota reached. Resets in 5h.\n", "Done anyway."],
+    ]) {
+      const { bridge, parts, err, text } = await runBannerTurn("ses-banner-then-more", bannerProc(chunks))
+      expect(err).toBeUndefined()
+      expect(text).toBe(chunks.filter((c): c is string => typeof c === "string").join(""))
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+      expect(bridge.getState("ses-banner-then-more").cooldownUntil).toBeNull()
+      await bridge.disposeAll()
+    }
+  })
 
   test("a quota banner split across two chunks is still the typed quota error", async () => {
     await expectQuotaError(
